@@ -63,6 +63,10 @@ pub struct ModuleDef {
     /// [`crate::FrameworkApp::on_startup`], so the app can rely on what they
     /// created.
     pub on_startup: Option<ModuleStartupFn>,
+    /// The cargo package the module came from and its `[modules.<package>]`
+    /// table from the app's `fse.toml` (TOML, empty without one) — set by
+    /// [`crate::modules!`].
+    pub app_config: Option<(&'static str, &'static str)>,
 }
 
 impl ModuleDef {
@@ -74,7 +78,17 @@ impl ModuleDef {
             locales: None,
             cronjobs: None,
             on_startup: None,
+            app_config: None,
         }
+    }
+
+    /// Set by [`crate::modules!`]: the module's package name and its config
+    /// table from the app's `fse.toml`.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn app_config(mut self, package: &'static str, config: &'static str) -> Self {
+        self.app_config = Some((package, config));
+        self
     }
 
     #[must_use]

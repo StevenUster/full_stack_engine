@@ -227,6 +227,17 @@ expression: "serde_json::to_string_pretty(&props).unwrap()"
       "to": "to"
     },
     "models": {
+      "contacts": {
+        "fields": {
+          "company": "Company",
+          "created_at": "Added",
+          "email": "Email",
+          "name": "Name",
+          "notes": "Notes",
+          "phone": "Phone"
+        },
+        "title": "Contacts"
+      },
       "orders": {
         "fields": {
           "created_at": "Created",

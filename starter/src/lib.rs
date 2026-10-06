@@ -42,7 +42,7 @@ pub static LOCALES_DIR: Dir<'_> = include_dir!("$CARGO_MANIFEST_DIR/locales");
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 define_roles! {
     (Admin,   "admin",   ["all"]),
-    (Manager, "manager", ["users.read", "users.write", "products.read", "products.write", "orders.read", "orders.write"]),
+    (Manager, "manager", ["users.read", "users.write", "products.read", "products.write", "orders.read", "orders.write", "contacts.read", "contacts.write"]),
     (User,    "user",    []),
     (None,    "none",    ["none"]),
 }
@@ -69,6 +69,9 @@ pub fn app() -> FrameworkApp {
         // Login/registration/password-reset/settings/user-admin, complete
         // with pages and emails from the theme.
         .module(full_stack_engine::auth_module::module::<AppRole>())
+        // The modules enabled in fse.toml (`fse module add`), in order —
+        // their models, routes, pages, locales and jobs.
+        .modules(full_stack_engine::modules!())
         // Generated admin CRUD for every #[model] struct in src/models/.
         .models::<AppRole>()
         // App locale files layer over the framework's built-in translations;

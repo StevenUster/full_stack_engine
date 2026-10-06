@@ -25,14 +25,11 @@ pub fn parse_sources(sources: &[(String, String)]) -> Result<Schema, Error> {
     parse_sources_with_external(sources, &[])
 }
 
-/// Like [`parse_sources`], but with additional already-known tables (module
-/// snapshots) available for foreign-key/relation resolution — so an app
-/// table can `references(SomeModuleStruct)` a table it doesn't define. The
-/// external tables are *not* part of the returned schema.
-pub fn parse_sources_with_external(
-    sources: &[(String, String)],
-    external: &[TableDef],
-) -> Result<Schema, Error> {
+/// The tables and enums of `sources` with foreign keys left as written
+/// (`references(User)` keeps the struct name). What another tables folder
+/// needs to resolve its own references to these structs — `fse migrate`
+/// resolves a local module's references to the app's `User` this way.
+pub fn parse_sources_unresolved(sources: &[(String, String)]) -> Result<Schema, Error> {
     let mut files = Vec::new();
     for (name, code) in sources {
         let file = syn::parse_file(code).map_err(|e| Error::new(format!("{name}: {e}")))?;
@@ -72,18 +69,33 @@ pub fn parse_sources_with_external(
                         table.name
                     )));
                 }
-                if external.iter().any(|t| t.name == table.name) {
-                    return Err(Error::new(format!(
-                        "{name}: table {} is already defined by a module — rename the \
-                         struct or set #[orm(table = \"...\")]",
-                        table.name
-                    )));
-                }
                 tables.push(table);
             }
         }
     }
     tables.sort_by(|a, b| a.name.cmp(&b.name));
+
+    Ok(Schema { tables, enums })
+}
+
+/// Like [`parse_sources`], but with additional already-known tables (module
+/// snapshots) available for foreign-key/relation resolution — so an app
+/// table can `references(SomeModuleStruct)` a table it doesn't define. The
+/// external tables are *not* part of the returned schema.
+pub fn parse_sources_with_external(
+    sources: &[(String, String)],
+    external: &[TableDef],
+) -> Result<Schema, Error> {
+    let Schema { mut tables, enums } = parse_sources_unresolved(sources)?;
+    for table in &tables {
+        if external.iter().any(|t| t.name == table.name) {
+            return Err(Error::new(format!(
+                "table {} of struct {} is already defined by a module — rename the \
+                 struct or set #[orm(table = \"...\")]",
+                table.name, table.struct_name
+            )));
+        }
+    }
 
     // Resolve foreign-key targets: `references(Event)` names a struct; turn
     // it into the table name. A name that already matches a table (e.g. from
@@ -640,12 +652,9 @@ fn last_segment_ident(ty: &syn::Type) -> Option<String> {
 /// are not a dependency here — this is a purely syntactic check, in the same
 /// spirit as [`has_derive`].)
 pub fn has_model_attr(attrs: &[syn::Attribute]) -> bool {
-    attrs.iter().any(|a| {
-        a.path()
-            .segments
-            .last()
-            .is_some_and(|s| s.ident == "model")
-    })
+    attrs
+        .iter()
+        .any(|a| a.path().segments.last().is_some_and(|s| s.ident == "model"))
 }
 
 /// Does `#[derive(...)]` on this item mention `name` (by last path segment,

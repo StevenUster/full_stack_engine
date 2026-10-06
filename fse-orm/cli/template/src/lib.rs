@@ -49,6 +49,8 @@ pub fn app() -> FrameworkApp {
         .configure(services::configure)
         // Login, registration, password reset, settings, user admin.
         .module(full_stack_engine::auth_module::module::<AppRole>())
+        // The modules enabled in fse.toml (`fse module add`).
+        .modules(full_stack_engine::modules!())
         // Everything the #[model] structs in src/models/ declare.
         .models::<AppRole>()
         .locales(

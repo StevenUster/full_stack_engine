@@ -3,6 +3,110 @@
   "schema": {
     "tables": [
       {
+        "name": "contacts",
+        "struct_name": "Contact",
+        "columns": [
+          {
+            "name": "id",
+            "rust_type": "i64",
+            "ty": "Integer",
+            "nullable": false,
+            "primary_key": true,
+            "unique": false,
+            "json": false,
+            "is_enum": false,
+            "index": false,
+            "default": null,
+            "references": null,
+            "check_in": null
+          },
+          {
+            "name": "name",
+            "rust_type": "String",
+            "ty": "Text",
+            "nullable": false,
+            "primary_key": false,
+            "unique": false,
+            "json": false,
+            "is_enum": false,
+            "index": false,
+            "default": null,
+            "references": null,
+            "check_in": null
+          },
+          {
+            "name": "email",
+            "rust_type": "String",
+            "ty": "Text",
+            "nullable": true,
+            "primary_key": false,
+            "unique": false,
+            "json": false,
+            "is_enum": false,
+            "index": false,
+            "default": null,
+            "references": null,
+            "check_in": null
+          },
+          {
+            "name": "company",
+            "rust_type": "String",
+            "ty": "Text",
+            "nullable": true,
+            "primary_key": false,
+            "unique": false,
+            "json": false,
+            "is_enum": false,
+            "index": false,
+            "default": null,
+            "references": null,
+            "check_in": null
+          },
+          {
+            "name": "phone",
+            "rust_type": "String",
+            "ty": "Text",
+            "nullable": true,
+            "primary_key": false,
+            "unique": false,
+            "json": false,
+            "is_enum": false,
+            "index": false,
+            "default": null,
+            "references": null,
+            "check_in": null
+          },
+          {
+            "name": "notes",
+            "rust_type": "String",
+            "ty": "Text",
+            "nullable": true,
+            "primary_key": false,
+            "unique": false,
+            "json": false,
+            "is_enum": false,
+            "index": false,
+            "default": null,
+            "references": null,
+            "check_in": null
+          },
+          {
+            "name": "created_at",
+            "rust_type": "NaiveDateTime",
+            "ty": "Timestamp",
+            "nullable": false,
+            "primary_key": false,
+            "unique": false,
+            "json": false,
+            "is_enum": false,
+            "index": false,
+            "default": "Now",
+            "references": null,
+            "check_in": null
+          }
+        ]
+      },
+      {
         "name": "orders",
         "struct_name": "Order",
         "columns": [
@@ -119,6 +223,22 @@
             "default": "Now",
             "references": null,
             "check_in": null
+          }
+        ],
+        "relations": [
+          {
+            "field": "product",
+            "target_struct": "Product",
+            "target_table": "products",
+            "local_column": "product_id",
+            "nullable": false
+          },
+          {
+            "field": "user",
+            "target_struct": "User",
+            "target_table": "users",
+            "local_column": "user_id",
+            "nullable": false
           }
         ]
       },

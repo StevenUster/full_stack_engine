@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT COUNT(*) as \"count!: i64\" FROM \"products\" WHERE \"slug\" = ?",
+  "query": "SELECT COUNT(*) as \"count!: i64\" FROM \"contacts\"",
   "describe": {
     "columns": [
       {
@@ -10,11 +10,11 @@
       }
     ],
     "parameters": {
-      "Right": 1
+      "Right": 0
     },
     "nullable": [
       false
     ]
   },
-  "hash": "1dad3de5c2415a1d91cd2d1fde0dfa824bc53c6f3d4c273066b27cd3f3d9edc7"
+  "hash": "b7222bd027eed3749509e465f9328fb4d9c26fd56335257ad4779db4f70d67aa"
 }

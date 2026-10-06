@@ -23,10 +23,10 @@ pub struct OrmConfig {
     /// Columns that must exist, per table — e.g. the framework's auth
     /// contract on `users`. Shipped in the starter template, not hardcoded.
     pub required_columns: BTreeMap<String, Vec<String>>,
-    /// Module crate names (cargo package names) whose tables and frontend
-    /// sources this app consumes. Their shipped `.fse/schema.json` snapshots
-    /// merge into `fse migrate`; `fse sync` extracts their `frontend/`
-    /// sources into `.fse/modules/` for the Astro build.
+    /// The enabled modules (cargo package names), in priority order — from
+    /// `[modules] enabled`, plus the pre-12 `[orm] modules` list. Their
+    /// shipped `.fse/schema.json` snapshots merge into `fse migrate`;
+    /// `fse sync` extracts their frontend sources into `.fse/modules/`.
     pub modules: Vec<String>,
 }
 
@@ -47,6 +47,24 @@ impl Default for OrmConfig {
 struct FseToml {
     #[serde(default)]
     orm: OrmConfig,
+    #[serde(default)]
+    modules: Option<toml::Table>,
+}
+
+/// `[modules] enabled` of a parsed fse.toml. The other keys of `[modules]`
+/// are the modules' own config tables.
+pub fn enabled_modules(modules: Option<&toml::Table>) -> Result<Vec<String>> {
+    let Some(enabled) = modules.and_then(|m| m.get("enabled")) else {
+        return Ok(Vec::new());
+    };
+    enabled
+        .as_array()
+        .and_then(|list| {
+            list.iter()
+                .map(|v| v.as_str().map(str::to_string))
+                .collect::<Option<Vec<_>>>()
+        })
+        .ok_or_else(|| eyre!("fse.toml: modules.enabled must be a list of crate names"))
 }
 
 pub fn load(root: &Path) -> Result<OrmConfig> {
@@ -57,7 +75,15 @@ pub fn load(root: &Path) -> Result<OrmConfig> {
     let raw = std::fs::read_to_string(&path)
         .wrap_err_with(|| format!("cannot read {}", path.display()))?;
     let parsed: FseToml = toml::from_str(&raw).wrap_err("fse.toml is not valid TOML")?;
-    Ok(parsed.orm)
+    let mut orm = parsed.orm;
+    let mut modules = enabled_modules(parsed.modules.as_ref())?;
+    for legacy in orm.modules.drain(..) {
+        if !modules.contains(&legacy) {
+            modules.push(legacy);
+        }
+    }
+    orm.modules = modules;
+    Ok(orm)
 }
 
 /// Reads `cfg.database_url_env` from `.env`/the environment, in that order.

@@ -45,6 +45,13 @@ pub fn run(root: &Path, cfg: &OrmConfig, database_url: Option<&str>) -> Result<(
 
     touch_rs_files(&root.join("src"))?;
     touch_rs_files(&root.join("tests"))?;
+    // Local modules compile as part of the app, so their queries land in
+    // the app's cache too — where sqlx looks for a workspace member's.
+    for module in crate::modules::discover(root, cfg)? {
+        if module.local {
+            touch_rs_files(&module.dir.join("src"))?;
+        }
+    }
 
     let cache_dir_abs = cache_dir
         .canonicalize()
@@ -112,7 +119,9 @@ fn touch_rs_files(dir: &Path) -> Result<()> {
     let mut stack = vec![dir.to_path_buf()];
     while let Some(current) = stack.pop() {
         for entry in fs::read_dir(&current).wrap_err_with(|| current.display().to_string())? {
-            let path = entry.wrap_err_with(|| current.display().to_string())?.path();
+            let path = entry
+                .wrap_err_with(|| current.display().to_string())?
+                .path();
             if path.is_dir() {
                 stack.push(path);
             } else if path.extension().is_some_and(|e| e == "rs") {

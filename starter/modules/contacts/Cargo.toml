@@ -1,0 +1,16 @@
+[package]
+name = "contacts"
+version = "0.1.0"
+edition = "2024"
+description = "Example fse module: a small address book."
+# A local example; a real module can live in its own git repository or on
+# crates.io unchanged.
+publish = false
+
+[dependencies]
+full_stack_engine = { version = "11.2.0", path = "../../../framework" }
+# Same reason as in the app: these crates' macros expand to `::crate::` paths.
+actix-web = "4"
+serde = { version = "1", features = ["derive"] }
+fse-orm = { version = "0.4.0", path = "../../../fse-orm/runtime" }
+sqlx = { version = "0.8", default-features = false }

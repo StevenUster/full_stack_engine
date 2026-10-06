@@ -39,3 +39,8 @@ users = [
     "sessions_valid_after",
     "created_at",
 ]
+
+# Modules, in priority order — managed by `fse module add/remove`.
+# `[modules.<name>]` tables configure one module each.
+[modules]
+enabled = ["contacts"]

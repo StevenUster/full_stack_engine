@@ -1,0 +1,56 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT \"id\" as \"id!: i64\", \"name\" as \"name!: String\", \"email\" as \"email: String\", \"company\" as \"company: String\", \"phone\" as \"phone: String\", \"notes\" as \"notes: String\", \"created_at\" as \"created_at!: ::sqlx::types::chrono::NaiveDateTime\" FROM \"contacts\"",
+  "describe": {
+    "columns": [
+      {
+        "name": "id!: i64",
+        "ordinal": 0,
+        "type_info": "Integer"
+      },
+      {
+        "name": "name!: String",
+        "ordinal": 1,
+        "type_info": "Text"
+      },
+      {
+        "name": "email: String",
+        "ordinal": 2,
+        "type_info": "Text"
+      },
+      {
+        "name": "company: String",
+        "ordinal": 3,
+        "type_info": "Text"
+      },
+      {
+        "name": "phone: String",
+        "ordinal": 4,
+        "type_info": "Text"
+      },
+      {
+        "name": "notes: String",
+        "ordinal": 5,
+        "type_info": "Text"
+      },
+      {
+        "name": "created_at!: ::sqlx::types::chrono::NaiveDateTime",
+        "ordinal": 6,
+        "type_info": "Datetime"
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      true,
+      true,
+      true,
+      false
+    ]
+  },
+  "hash": "f4b21d8d501b5c21d6e047a3af13c7c2d7fc0f8ec15a87c62f8e62bdbfce6299"
+}

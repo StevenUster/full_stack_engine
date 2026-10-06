@@ -39,29 +39,75 @@ pub struct MigrateOutcome {
 pub async fn run(root: &Path, opts: &MigrateOpts) -> Result<MigrateOutcome> {
     let cfg = config::load(root)?;
 
-    // Module tables (shipped snapshots) resolve app foreign keys and merge
-    // into the schema, so their DDL lands in the app's own migrations.
+    // Module tables resolve app foreign keys and merge into the schema, so
+    // their DDL lands in the app's own migrations. A published module ships
+    // its tables as a snapshot; a local one is read from its source like the
+    // app's own (its snapshot is written here, ready for publishing). Its
+    // references may name earlier modules' structs and the app's (`User`).
+    let app_sources = read_sources(&root.join(&cfg.tables_dir))?;
+    let app_structs = parse::parse_sources_unresolved(&app_sources)?.tables;
     let mut external = Vec::new();
     let mut module_schemas = Vec::new();
     for module in crate::modules::discover(root, &cfg)? {
-        let schema = crate::modules::load_schema(&module)?;
+        let schema = if module.local {
+            let dir = module.dir.join(&module.tables_dir);
+            let sources = if dir.exists() {
+                read_sources(&dir)?
+            } else {
+                Vec::new()
+            };
+            let known: Vec<_> = external.iter().chain(&app_structs).cloned().collect();
+            let schema = parse::parse_sources_with_external(&sources, &known)
+                .wrap_err_with(|| format!("module `{}`", module.name))?;
+            if !opts.dry_run && !sources.is_empty() {
+                let path = module.dir.join(".fse/schema.json");
+                let current = fs::read_to_string(&path).ok();
+                let fresh = snapshot::schema_to_json(&schema);
+                if current.as_deref() != Some(fresh.as_str()) {
+                    write_snapshot(
+                        &path,
+                        &snapshot::Snapshot {
+                            schema: schema.clone(),
+                            retained: Vec::new(),
+                        },
+                    )?;
+                }
+            }
+            schema
+        } else {
+            crate::modules::load_schema(&module)?
+        };
         external.extend(schema.tables.iter().cloned());
         module_schemas.push((module.name, schema));
     }
 
-    let mut new_schema = parse_tables(root, &cfg, &external)?;
+    if app_sources.is_empty() {
+        bail!("no .rs files in {}", root.join(&cfg.tables_dir).display());
+    }
+    let mut new_schema = parse::parse_sources_with_external(&app_sources, &external)?;
     for (name, schema) in module_schemas {
         new_schema.merge(schema, &name)?;
     }
     validate_required_columns(&new_schema, &cfg)?;
 
     let snapshot_path = root.join(&cfg.snapshot_path);
-    let old_schema = if snapshot_path.exists() {
-        let raw = fs::read_to_string(&snapshot_path)
-            .wrap_err_with(|| format!("cannot read {}", snapshot_path.display()))?;
-        snapshot::schema_from_json(&raw)?
-    } else {
-        Schema::default()
+    let old_snapshot = read_snapshot(&snapshot_path)?;
+    let mut old_schema = old_snapshot.schema.clone();
+    // Tables of a removed module are never dropped. When the module is back,
+    // its tables rejoin the old schema as they were left, so the diff only
+    // carries what changed since.
+    let mut retained = Vec::new();
+    for table in old_snapshot.retained.iter().cloned() {
+        if new_schema.table(&table.name).is_some() {
+            old_schema.tables.push(table);
+        } else {
+            retained.push(table);
+        }
+    }
+    old_schema.tables.sort_by(|a, b| a.name.cmp(&b.name));
+    let new_snapshot = snapshot::Snapshot {
+        schema: new_schema.clone(),
+        retained,
     };
 
     let migrations_dir = root.join(&cfg.migrations_dir);
@@ -95,7 +141,7 @@ pub async fn run(root: &Path, opts: &MigrateOpts) -> Result<MigrateOutcome> {
         ));
         fs::write(&file, &migration.sql)
             .wrap_err_with(|| format!("cannot write {}", file.display()))?;
-        write_snapshot(&snapshot_path, &new_schema)?;
+        write_snapshot(&snapshot_path, &new_snapshot)?;
         println!("wrote {}", file.display());
 
         outcome.needs_manual_edit = migration.needs_manual_edit;
@@ -109,9 +155,10 @@ pub async fn run(root: &Path, opts: &MigrateOpts) -> Result<MigrateOutcome> {
         }
     } else {
         // Keep the snapshot in existence even when nothing changed (first
-        // run of an app whose migrations already match its structs).
-        if !snapshot_path.exists() {
-            write_snapshot(&snapshot_path, &new_schema)?;
+        // run of an app whose migrations already match its structs), and
+        // record a retained table rejoining unchanged.
+        if !opts.dry_run && (!snapshot_path.exists() || new_snapshot != old_snapshot) {
+            write_snapshot(&snapshot_path, &new_snapshot)?;
         }
         println!("schema up to date.");
     }
@@ -128,8 +175,8 @@ pub async fn run(root: &Path, opts: &MigrateOpts) -> Result<MigrateOutcome> {
     Ok(outcome)
 }
 
-fn parse_tables(root: &Path, cfg: &OrmConfig, external: &[fse_schema::TableDef]) -> Result<Schema> {
-    let dir = root.join(&cfg.tables_dir);
+/// `(file name, contents)` of every `.rs` file of a tables folder.
+fn read_sources(dir: &Path) -> Result<Vec<(String, String)>> {
     if !dir.exists() {
         bail!(
             "tables folder {} does not exist (set orm.tables_dir in fse.toml)",
@@ -137,7 +184,7 @@ fn parse_tables(root: &Path, cfg: &OrmConfig, external: &[fse_schema::TableDef])
         );
     }
     let mut sources = Vec::new();
-    for entry in fs::read_dir(&dir).wrap_err_with(|| dir.display().to_string())? {
+    for entry in fs::read_dir(dir).wrap_err_with(|| dir.display().to_string())? {
         let path = entry.wrap_err_with(|| dir.display().to_string())?.path();
         if path.extension().is_some_and(|e| e == "rs") {
             sources.push((
@@ -147,10 +194,7 @@ fn parse_tables(root: &Path, cfg: &OrmConfig, external: &[fse_schema::TableDef])
         }
     }
     sources.sort();
-    if sources.is_empty() {
-        bail!("no .rs files in {}", dir.display());
-    }
-    Ok(parse::parse_sources_with_external(&sources, external)?)
+    Ok(sources)
 }
 
 /// The framework contract from fse.toml: every listed table must exist and
@@ -173,12 +217,22 @@ fn validate_required_columns(schema: &Schema, cfg: &OrmConfig) -> Result<()> {
     Ok(())
 }
 
-fn write_snapshot(path: &Path, schema: &Schema) -> Result<()> {
+/// The committed snapshot; an app without one starts from nothing.
+pub(crate) fn read_snapshot(path: &Path) -> Result<snapshot::Snapshot> {
+    if !path.exists() {
+        return Ok(snapshot::Snapshot::default());
+    }
+    let raw =
+        fs::read_to_string(path).wrap_err_with(|| format!("cannot read {}", path.display()))?;
+    Ok(snapshot::snapshot_from_json(&raw)?)
+}
+
+pub(crate) fn write_snapshot(path: &Path, snapshot: &snapshot::Snapshot) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
             .wrap_err_with(|| format!("cannot create {}", parent.display()))?;
     }
-    fs::write(path, snapshot::schema_to_json(schema))
+    fs::write(path, snapshot::snapshot_to_json(snapshot))
         .wrap_err_with(|| format!("cannot write {}", path.display()))
 }
 

@@ -47,6 +47,10 @@ pub mod uploads;
 // need their own `inventory` dependency.
 pub use inventory;
 
+/// The app's enabled modules from `fse.toml` `[modules] enabled`, as
+/// `Vec<modules::ModuleDef>` for [`FrameworkApp::modules`]. See the macro's
+/// documentation.
+pub use full_stack_engine_macros::modules;
 /// Every theme in the app's `themes/` folder, embedded, with the active one
 /// from `fse.toml` — a [`themes::ThemeSet`]. See the macro's documentation.
 pub use full_stack_engine_macros::themes;
@@ -644,8 +648,24 @@ impl FrameworkApp {
     /// ```
     #[must_use]
     pub fn module(mut self, def: modules::ModuleDef) -> Self {
-        self.modules.push(def);
+        // Added twice (by hand and through `modules!()`) is mounted once.
+        if !self.modules.iter().any(|m| m.name == def.name) {
+            self.modules.push(def);
+        }
         self
+    }
+
+    /// Adds every module of `defs` in order — the app's enabled modules from
+    /// `fse.toml`, via [`modules!`]:
+    ///
+    /// ```ignore
+    /// FrameworkApp::new()
+    ///     .module(full_stack_engine::auth_module::module::<AppRole>())
+    ///     .modules(full_stack_engine::modules!())
+    /// ```
+    #[must_use]
+    pub fn modules(self, defs: impl IntoIterator<Item = modules::ModuleDef>) -> Self {
+        defs.into_iter().fold(self, Self::module)
     }
 
     /// The app's locale files and the one language-switching strategy in

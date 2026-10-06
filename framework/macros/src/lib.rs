@@ -12,6 +12,7 @@ use proc_macro::TokenStream;
 
 mod link;
 mod model;
+mod modules;
 mod resource;
 mod themes;
 
@@ -108,6 +109,30 @@ pub fn model(args: TokenStream, input: TokenStream) -> TokenStream {
 #[proc_macro]
 pub fn themes(input: TokenStream) -> TokenStream {
     themes::expand(input.into())
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
+}
+
+/// The app's enabled modules, as `Vec<full_stack_engine::modules::ModuleDef>`
+/// in priority order — read from `fse.toml` at compile time:
+///
+/// ```toml
+/// [modules]
+/// enabled = ["crm", "ecommerce"]   # managed by `fse module add/remove`
+///
+/// [modules.ecommerce]              # this module's config
+/// currency = "EUR"
+/// ```
+///
+/// ```ignore
+/// FrameworkApp::new().modules(full_stack_engine::modules!())
+/// ```
+///
+/// Each name is a cargo dependency of the app whose crate root has
+/// `pub fn module() -> ModuleDef`. Editing `fse.toml` recompiles the app.
+#[proc_macro]
+pub fn modules(input: TokenStream) -> TokenStream {
+    modules::expand(input.into())
         .unwrap_or_else(syn::Error::into_compile_error)
         .into()
 }

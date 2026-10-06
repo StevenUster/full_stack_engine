@@ -1,0 +1,8 @@
+# Marks this crate as an fse module; the app enables it with
+# `fse module add modules/contacts`.
+[module]
+# Modules that must be enabled before this one, by crate name.
+depends = []
+
+[orm]
+tables_dir = "src/models"

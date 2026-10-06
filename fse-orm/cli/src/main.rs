@@ -17,6 +17,9 @@ USAGE:
     fse prepare
     fse routes
     fse sync
+    fse module add <crate[@version] | git-url | folder> [--tag|--branch|--rev <ref>] [--package <crate>]
+    fse module remove <name>
+    fse module list
 
 `fse new <name>` creates a ready-to-run app in ./<name> (a .env with a
 fresh secret included): then `cd <name> && fse migrate && cargo test`.
@@ -36,9 +39,14 @@ step. `fse prepare` runs just that last step on its own, e.g. after
 editing a query without changing the schema. Both cover query!-family
 call sites under src/ and tests/, including #[cfg(test)] code.
 
-Modules ([orm] modules = [...] in fse.toml): their shipped schema
-snapshots merge into `fse migrate` automatically; `fse sync` extracts
-their frontend/ sources into .fse/modules/ for the Astro build.
+Modules are crates that add models, routes, pages and more to the app.
+`fse module add` installs one from crates.io, a (private) git repository
+or a local folder such as modules/crm: it adds the cargo dependency and
+enables it under [modules] in fse.toml, which `full_stack_engine::modules!()`
+reads at compile time. Their shipped schema snapshots merge into
+`fse migrate`; `fse sync` extracts their frontend sources into
+.fse/modules/ for the theme build. `fse module remove` disables one and
+keeps its tables and data.
 
 OPTIONS:
     --dry-run     print the pending schema change, write nothing
@@ -60,6 +68,71 @@ fn run_app(root: &std::path::Path, flag: &str) -> Result<()> {
         .wrap_err("cannot run cargo")?;
     if !status.success() {
         std::process::exit(status.code().unwrap_or(1));
+    }
+    Ok(())
+}
+
+/// The value after `--name` in `args`.
+fn option<'a>(args: &'a [String], name: &str) -> Option<&'a String> {
+    args.iter()
+        .position(|a| a == name)
+        .and_then(|i| args.get(i + 1))
+}
+
+/// `fse module add|remove|list`.
+fn module_command(root: &std::path::Path, args: &[String]) -> Result<()> {
+    let usage = || -> ! {
+        eprintln!(
+            "usage: fse module add <crate[@version] | git-url | folder> \
+             [--tag|--branch|--rev <ref>] [--package <crate>]\n       \
+             fse module remove <name>\n       fse module list"
+        );
+        std::process::exit(2);
+    };
+    let target = args.get(1).filter(|a| !a.starts_with('-'));
+    match args.first().map(String::as_str) {
+        Some("add") => {
+            let Some(target) = target else { usage() };
+            let reference = ["tag", "branch", "rev"].into_iter().find_map(|kind| {
+                option(args, &format!("--{kind}")).map(|v| (kind.to_string(), v.clone()))
+            });
+            let source = modules::Source::parse(root, target, reference);
+            let added = modules::add(root, &source, option(args, "--package").map(String::as_str))?;
+            println!("enabled module `{}` ({})", added.name, added.dir.display());
+            let cfg = config::load(root)?;
+            modules::sync(root, &cfg)?;
+            println!("\nTables it brings:");
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .wrap_err("cannot start the tokio runtime")?;
+            runtime.block_on(migrate::run(
+                root,
+                &MigrateOpts {
+                    dry_run: true,
+                    ..MigrateOpts::default()
+                },
+            ))?;
+            println!("\nNext: `fse migrate` to create them, then `cargo run`.");
+        }
+        Some("remove") => {
+            let Some(name) = target else { usage() };
+            let cfg = config::load(root)?;
+            let removed = modules::remove(root, &cfg, name)?;
+            println!("removed module `{name}`");
+            if !removed.kept_tables.is_empty() {
+                println!(
+                    "its tables stay in the database with their data: {}",
+                    removed.kept_tables.join(", ")
+                );
+            }
+            if let Some(folder) = removed.folder {
+                println!("its folder stays: {}", folder.display());
+            }
+            modules::sync(root, &config::load(root)?)?;
+        }
+        Some("list") => modules::list(root, &config::load(root)?)?,
+        _ => usage(),
     }
     Ok(())
 }
@@ -118,6 +191,7 @@ fn main() -> Result<()> {
             let cfg = config::load(&root)?;
             modules::sync(&root, &cfg)?;
         }
+        Some("module") => module_command(&root, &args[1..])?,
         None | Some("help") | Some("--help") | Some("-h") => print!("{HELP}"),
         Some(other) => {
             eprintln!("unknown command `{other}`\n\n{HELP}");

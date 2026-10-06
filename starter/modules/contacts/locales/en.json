@@ -1,0 +1,15 @@
+{
+  "models": {
+    "contacts": {
+      "title": "Contacts",
+      "fields": {
+        "name": "Name",
+        "email": "Email",
+        "company": "Company",
+        "phone": "Phone",
+        "notes": "Notes",
+        "created_at": "Added"
+      }
+    }
+  }
+}

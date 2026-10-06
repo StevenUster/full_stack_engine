@@ -19,6 +19,7 @@ actix-web = "4"
 serde = { version = "1", features = ["derive"] }
 fse-orm = { version = "0.4.0", path = "../fse-orm/runtime" }
 sqlx = { version = "0.8", default-features = false }
+contacts = { version = "0.1.0", path = "modules/contacts" }
 
 [dev-dependencies]
 # Page snapshots; `cargo insta review` accepts an intended change.
@@ -28,3 +29,7 @@ insta = "1"
 lto = true
 codegen-units = 1
 opt-level = 3
+
+# Local modules (modules/*) are path dependencies inside this folder,
+# which makes them members: one Cargo.lock and target/ for all.
+[workspace]

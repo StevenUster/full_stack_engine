@@ -354,6 +354,7 @@ dependencies = [
  "sqlx",
  "tokio",
  "toml",
+ "toml_edit",
 ]
 
 [[package]]
