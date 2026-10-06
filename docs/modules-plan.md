@@ -99,7 +99,27 @@ Original plan:
   `add` refuses (and names) missing ones, `remove` refuses while a dependent
   is enabled, `modules!()` orders dependencies first.
 
-### 2. Cross-module data (ERP-critical)
+### 2. Cross-module data (ERP-critical) — DONE (2026-10-06)
+
+Delivered differently from the plan below: no `links`/`build.rs`. The
+app's `fse migrate` (which already locates every module through cargo)
+writes **`.fse/external.json`** per crate — the tables it may name but
+doesn't define, with their struct paths: the app gets every module's
+tables, a local module its dependencies' (transitively) plus the app's
+contract tables from `[orm.required_columns]` (`users`: referenceable,
+not nameable). The query macros read it after the crate's own folder
+(`derive(Table)` `include_bytes!`es it, so a rewrite recompiles); a
+published module ships it. Proven by `fse-orm/tests-ext` (another crate's
+`Event`: FK, `include:`, `insert!`/`count!`) and the starter (`count!` on
+the module's `Contact`; `Contact.owner_id → User`).
+- Registry: `ModelMeta.krate`; two models with one struct name fail
+  `check()` naming both crates (duplicate tables already panicked).
+- Found and fixed on the way (not module-specific): an added foreign-key
+  column lost its constraint (`ADD COLUMN` without `REFERENCES`).
+- Not done: `include:` of the app's `User` from a module (needs a
+  framework-owned view type) — the generated UI shows it by title anyway.
+
+Original plan:
 - **ORM macros see other modules' tables.** Today `find!`/`insert!`/
   `update!`/relations parse only the current crate's `tables_dir`. Mechanism:
   each module crate declares `links = "fse_module_<name>"` and its `build.rs`

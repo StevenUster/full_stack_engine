@@ -48,7 +48,8 @@ pub async fn run(root: &Path, opts: &MigrateOpts) -> Result<MigrateOutcome> {
     let app_structs = parse::parse_sources_unresolved(&app_sources)?.tables;
     let mut external = Vec::new();
     let mut module_schemas = Vec::new();
-    for module in crate::modules::discover(root, &cfg)? {
+    let modules = crate::modules::discover(root, &cfg)?;
+    for module in &modules {
         let schema = if module.local {
             let dir = module.dir.join(&module.tables_dir);
             let sources = if dir.exists() {
@@ -75,16 +76,19 @@ pub async fn run(root: &Path, opts: &MigrateOpts) -> Result<MigrateOutcome> {
             }
             schema
         } else {
-            crate::modules::load_schema(&module)?
+            crate::modules::load_schema(module)?
         };
         external.extend(schema.tables.iter().cloned());
-        module_schemas.push((module.name, schema));
+        module_schemas.push((module.name.clone(), schema));
     }
 
     if app_sources.is_empty() {
         bail!("no .rs files in {}", root.join(&cfg.tables_dir).display());
     }
     let mut new_schema = parse::parse_sources_with_external(&app_sources, &external)?;
+    if !opts.dry_run {
+        write_external_tables(root, &cfg, &modules, &module_schemas, &new_schema)?;
+    }
     for (name, schema) in module_schemas {
         new_schema.merge(schema, &name)?;
     }
@@ -173,6 +177,95 @@ pub async fn run(root: &Path, opts: &MigrateOpts) -> Result<MigrateOutcome> {
         crate::prepare::run(root, &cfg, opts.database_url.as_deref())?;
     }
     Ok(outcome)
+}
+
+/// Writes `.fse/external.json` — the tables a crate may name but doesn't
+/// define — for the app (every module's tables) and for each local module
+/// (its dependencies' tables, plus the app's contract tables from
+/// `[orm.required_columns]`, which it may reference but not name). A
+/// published module ships its own.
+fn write_external_tables(
+    root: &Path,
+    cfg: &OrmConfig,
+    modules: &[crate::modules::ModuleInfo],
+    module_schemas: &[(String, Schema)],
+    app_schema: &Schema,
+) -> Result<()> {
+    use fse_schema::external::{self, ExternalTable};
+
+    let tables_of = |module: &crate::modules::ModuleInfo| -> Vec<ExternalTable> {
+        module_schemas
+            .iter()
+            .filter(|(name, _)| *name == module.name)
+            .flat_map(|(_, schema)| &schema.tables)
+            .map(|table| ExternalTable {
+                krate: Some(module.name.clone()),
+                path: Some(external::struct_path(
+                    &module.name,
+                    &module.tables_dir,
+                    &table.struct_name,
+                )),
+                table: table.clone(),
+            })
+            .collect()
+    };
+
+    let app_external: Vec<ExternalTable> = modules.iter().flat_map(tables_of).collect();
+    write_external(root, &app_external)?;
+
+    for module in modules.iter().filter(|m| m.local) {
+        // The modules it depends on, transitively.
+        let mut deps: Vec<&str> = module.depends.iter().map(String::as_str).collect();
+        let mut i = 0;
+        while i < deps.len() {
+            if let Some(dep) = modules.iter().find(|m| m.name == deps[i]) {
+                for next in &dep.depends {
+                    if !deps.contains(&next.as_str()) {
+                        deps.push(next);
+                    }
+                }
+            }
+            i += 1;
+        }
+        let mut tables: Vec<ExternalTable> = modules
+            .iter()
+            .filter(|m| deps.contains(&m.name.as_str()))
+            .flat_map(tables_of)
+            .collect();
+        tables.extend(
+            app_schema
+                .tables
+                .iter()
+                .filter(|t| cfg.required_columns.contains_key(&t.name))
+                .map(|table| ExternalTable {
+                    krate: None,
+                    path: None,
+                    table: table.clone(),
+                }),
+        );
+        write_external(&module.dir, &tables)?;
+    }
+    Ok(())
+}
+
+/// Writes `dir/.fse/external.json` when its content changes (an unchanged
+/// file keeps the crate from recompiling); removes it when empty.
+fn write_external(dir: &Path, tables: &[fse_schema::external::ExternalTable]) -> Result<()> {
+    let path = dir.join(fse_schema::external::EXTERNAL_PATH);
+    if tables.is_empty() {
+        if path.exists() {
+            fs::remove_file(&path).wrap_err_with(|| format!("cannot remove {}", path.display()))?;
+        }
+        return Ok(());
+    }
+    let json = fse_schema::external::to_json(tables);
+    if fs::read_to_string(&path).ok().as_deref() == Some(json.as_str()) {
+        return Ok(());
+    }
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).wrap_err_with(|| parent.display().to_string())?;
+    }
+    fs::write(&path, json).wrap_err_with(|| format!("cannot write {}", path.display()))
 }
 
 /// `(file name, contents)` of every `.rs` file of a tables folder.

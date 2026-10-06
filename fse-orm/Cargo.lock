@@ -1487,6 +1487,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "tests-ext"
+version = "0.4.0"
+dependencies = [
+ "fse-orm",
+ "fse-schema",
+ "sqlx",
+ "tests-app",
+ "tokio",
+]
+
+[[package]]
 name = "thiserror"
 version = "2.0.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"

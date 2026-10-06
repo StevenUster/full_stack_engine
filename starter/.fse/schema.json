@@ -91,6 +91,24 @@
             "check_in": null
           },
           {
+            "name": "owner_id",
+            "rust_type": "i64",
+            "ty": "Integer",
+            "nullable": true,
+            "primary_key": false,
+            "unique": false,
+            "json": false,
+            "is_enum": false,
+            "index": true,
+            "default": null,
+            "references": {
+              "table": "users",
+              "column": "id",
+              "on_delete": "SetNull"
+            },
+            "check_in": null
+          },
+          {
             "name": "created_at",
             "rust_type": "NaiveDateTime",
             "ty": "Timestamp",

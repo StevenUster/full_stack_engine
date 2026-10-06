@@ -242,8 +242,15 @@ fn diff_table(
             }
         }
         for c in &added {
+            // The foreign key goes inline: SQLite can't add a table
+            // constraint to an existing table.
+            let references = c
+                .references
+                .as_ref()
+                .map(|fk| format!(" {}", crate::sql::references_sql(fk)))
+                .unwrap_or_default();
             stmts.push(format!(
-                "ALTER TABLE {} ADD COLUMN {};",
+                "ALTER TABLE {} ADD COLUMN {}{references};",
                 quote_ident(&new.name),
                 column_sql(c, false)
             ));

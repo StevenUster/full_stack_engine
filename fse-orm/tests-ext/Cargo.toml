@@ -1,0 +1,25 @@
+# Internal fixture: a crate whose tables live next to another crate's, the
+# way an app's module depends on another module (Ecommerce on CRM). Its
+# build script writes .fse/external.json from tests-app's tables — what
+# the app's `fse migrate` does for a local module — and creates a database
+# holding both crates' tables, so the query macros resolve and sqlx checks
+# cross-crate references, `include:` joins and queries on tests-app's
+# tables from here.
+[package]
+name = "tests-ext"
+publish = false
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+fse-orm = { path = "../runtime" }
+tests-app = { path = "../tests-app" }
+sqlx = { version = "0.8", features = ["sqlite", "runtime-tokio", "chrono"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt"] }
+
+[build-dependencies]
+fse-schema = { path = "../schema" }
+sqlx = { version = "0.8", features = ["sqlite", "runtime-tokio"] }
+tokio = { version = "1", features = ["rt"] }

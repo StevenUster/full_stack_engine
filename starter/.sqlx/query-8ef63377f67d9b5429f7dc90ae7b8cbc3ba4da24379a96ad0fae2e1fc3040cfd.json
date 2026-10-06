@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE \"contacts\" SET \"name\" = ?, \"email\" = ?, \"company\" = ?, \"phone\" = ?, \"notes\" = ?, \"owner_id\" = ?, \"created_at\" = ? WHERE \"id\" = ?",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 8
+    },
+    "nullable": []
+  },
+  "hash": "8ef63377f67d9b5429f7dc90ae7b8cbc3ba4da24379a96ad0fae2e1fc3040cfd"
+}

@@ -142,6 +142,7 @@ pub fn expand(args: TokenStream, item: &syn::ItemStruct) -> syn::Result<TokenStr
                     table_json: #table_json,
                     ui: &__FSE_MODEL_UI,
                     resource: &__FSE_MODEL_RESOURCE,
+                    krate: ::core::env!("CARGO_PKG_NAME"),
                 }
             }
         };
@@ -252,9 +253,9 @@ fn parse_nav(meta: &syn::meta::ParseNestedMeta<'_>) -> syn::Result<NavOpt> {
                         .chars()
                         .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
                 {
-                    return Err(inner.error(
-                        "icon is a lowercase icon name, e.g. icon = \"calendar\"",
-                    ));
+                    return Err(
+                        inner.error("icon is a lowercase icon name, e.g. icon = \"calendar\"")
+                    );
                 }
                 nav.icon = Some(icon);
             } else {

@@ -33,7 +33,11 @@ fn app() -> (PathBuf, MigrateOpts) {
         "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\n",
     );
     write(&root, "src/lib.rs", "");
-    write(&root, "fse.toml", "[orm]\ntables_dir = \"src/models\"\n");
+    write(
+        &root,
+        "fse.toml",
+        "[orm]\ntables_dir = \"src/models\"\n\n[orm.required_columns]\nusers = [\"id\", \"email\"]\n",
+    );
     write(
         &root,
         "src/models/user.rs",
@@ -133,6 +137,39 @@ async fn add_migrate_remove_and_add_again() {
     assert!(sql.contains("REFERENCES \"contacts\""), "{sql}");
     assert_eq!(tables(&opts).await, ["contacts", "orders", "users"]);
     assert!(root.join("modules/crm/.fse/schema.json").is_file());
+
+    // What each crate's query macros may name beyond its own tables: the
+    // app every module table (with its path), a module its dependencies'
+    // tables plus the app's contract tables (which have no path).
+    let external = |dir: &str| -> Vec<(Option<String>, String)> {
+        let raw = fs::read_to_string(root.join(dir).join(".fse/external.json")).unwrap();
+        fse_schema::external::from_json(&raw)
+            .unwrap()
+            .into_iter()
+            .map(|e| (e.path, e.table.name))
+            .collect()
+    };
+    assert_eq!(
+        external(""),
+        [
+            (
+                Some("::crm::models::contact::Contact".into()),
+                "contacts".into()
+            ),
+            (Some("::shop::models::order::Order".into()), "orders".into()),
+        ]
+    );
+    assert_eq!(external("modules/crm"), [(None, "users".into())]);
+    assert_eq!(
+        external("modules/shop"),
+        [
+            (
+                Some("::crm::models::contact::Contact".into()),
+                "contacts".into()
+            ),
+            (None, "users".into()),
+        ]
+    );
 
     // crm is needed by shop.
     let cfg = config::load(&root).unwrap();

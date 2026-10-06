@@ -162,6 +162,26 @@ fn simple_added_column_uses_alter_table() {
 }
 
 #[test]
+fn added_foreign_key_column_keeps_its_constraint() {
+    let new_src = PRODUCT_V1.replace(
+        "pub name: String,",
+        "pub name: String,\n    #[orm(references(Event, on_delete = set_null))]\n    \
+         pub featured_event_id: Option<i64>,",
+    );
+    let m = diff_schemas(
+        &v1(),
+        &schema_of(&[("event.rs", EVENT), ("product.rs", &new_src)]),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        m.sql,
+        "ALTER TABLE \"products\" ADD COLUMN \"featured_event_id\" INTEGER \
+         REFERENCES \"events\"(\"id\") ON DELETE SET NULL;\n"
+    );
+}
+
+#[test]
 fn renamed_column_uses_rename_column() {
     let new_src = PRODUCT_V1.replace(
         "pub name: String,",
@@ -510,7 +530,12 @@ pub struct Stock {
         &module_schema.tables,
     )
     .unwrap();
-    let fk = schema.tables[0].column("erp_item_id").unwrap().references.clone().unwrap();
+    let fk = schema.tables[0]
+        .column("erp_item_id")
+        .unwrap()
+        .references
+        .clone()
+        .unwrap();
     assert_eq!(fk.table, "erp_items");
     // External tables are context, not output.
     assert!(schema.table("erp_items").is_none());

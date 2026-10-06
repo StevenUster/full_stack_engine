@@ -16,6 +16,8 @@ pub struct Contact {
     pub phone: Option<String>,
     #[ui(textarea)]
     pub notes: Option<String>,
+    #[orm(index, references(User, on_delete = set_null))]
+    pub owner_id: Option<i64>,
     #[orm(default = now)]
     #[ui(list, format = date)]
     pub created_at: NaiveDateTime,

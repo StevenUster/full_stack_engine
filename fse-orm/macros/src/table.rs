@@ -203,7 +203,10 @@ pub fn expand(item: &syn::ItemStruct) -> syn::Result<TokenStream> {
     let col_consts = column_consts(&cols)?;
     let from_row_fields: Vec<TokenStream> = cols.iter().map(from_row_field).collect();
 
+    let tracking = crate::lookup::tracking();
     Ok(quote! {
+        #tracking
+
         impl #ident {
             pub const TABLE: &'static str = #table_name;
 

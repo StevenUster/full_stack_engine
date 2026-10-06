@@ -3,8 +3,9 @@
 //! the app's own models: its generated admin, its permissions, its sidebar
 //! entry and its translations.
 
+use contacts::models::contact::Contact;
 use full_stack_engine::testing::TestApp;
-use starter::AppRole;
+use starter::{AppRole, count};
 
 #[actix_web::test]
 async fn the_contacts_module_is_part_of_the_app() {
@@ -44,4 +45,14 @@ async fn the_contacts_module_is_part_of_the_app() {
     let list = app.get("/admin/contacts").as_user(&manager).send().await;
     assert!(list.body.contains("Ada Lovelace"));
     assert!(list.body.contains("Analytical Engines"));
+
+    // The app queries the module's table like its own (the ORM finds it
+    // through .fse/external.json, written by `fse migrate`).
+    assert_eq!(count!(Contact, &app.db, all).await.unwrap(), 1);
+    assert_eq!(
+        count!(Contact, &app.db, company == "Analytical Engines")
+            .await
+            .unwrap(),
+        1
+    );
 }

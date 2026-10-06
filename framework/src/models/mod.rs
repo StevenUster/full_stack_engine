@@ -150,6 +150,8 @@ pub struct ModelRegistration {
     pub table_json: &'static str,
     pub ui: &'static UiModel,
     pub resource: &'static dyn ModelResource,
+    /// The cargo package defining the struct — the app's or a module's.
+    pub krate: &'static str,
 }
 
 inventory::collect!(ModelRegistration);
@@ -362,6 +364,8 @@ pub struct ModelMeta {
     pub ui: &'static UiModel,
     /// The generated typed data access for this model.
     pub resource: &'static dyn ModelResource,
+    /// The cargo package defining the struct — the app's or a module's.
+    pub krate: &'static str,
 }
 
 /// One `#[model(link = owner_col)]` join table as submitted by the macro.
@@ -432,6 +436,7 @@ static MODELS: LazyLock<Vec<ModelMeta>> = LazyLock::new(|| {
                 .expect("table_json is written by the #[model] macro and always valid"),
             ui: reg.ui,
             resource: reg.resource,
+            krate: reg.krate,
         })
         .collect();
     models.sort_by(|a, b| a.table.name.cmp(&b.table.name));
@@ -559,6 +564,19 @@ pub async fn visible_parent_ids(
 pub fn check() -> Result<(), String> {
     let mut problems = Vec::new();
     let models = registered_models();
+    // Struct names identify models (foreign keys, relations, parents), so
+    // two crates — the app and a module, or two modules — can't share one.
+    for (i, a) in models.iter().enumerate() {
+        for b in &models[i + 1..] {
+            if a.table.struct_name == b.table.struct_name {
+                problems.push(format!(
+                    "two models are named `{}`: table `{}` from `{}` and table `{}` from `{}` \
+                     — rename one of the structs",
+                    a.table.struct_name, a.table.name, a.krate, b.table.name, b.krate
+                ));
+            }
+        }
+    }
     for m in models {
         let name = &m.table.struct_name;
         if let Some(column) = m.ui.parent {
@@ -1036,6 +1054,7 @@ mod tests {
             },
             ui,
             resource: &NoResource,
+            krate: "app",
         }
     }
 

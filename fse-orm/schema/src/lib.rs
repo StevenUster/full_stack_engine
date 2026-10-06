@@ -11,6 +11,7 @@
 //! column names and constraints all come from the parsed structs.
 
 pub mod diff;
+pub mod external;
 pub mod model;
 pub mod parse;
 pub mod snapshot;

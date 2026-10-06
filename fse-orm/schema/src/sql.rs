@@ -42,6 +42,20 @@ pub fn column_sql(c: &ColumnDef, auto_pk: bool) -> String {
     parts.join(" ")
 }
 
+/// `REFERENCES "users"("id") ON DELETE SET NULL` — a table constraint's
+/// tail in CREATE TABLE, and inline on an added column.
+pub fn references_sql(fk: &crate::model::ForeignKey) -> String {
+    let mut sql = format!(
+        "REFERENCES {}({})",
+        quote_ident(&fk.table),
+        quote_ident(&fk.column)
+    );
+    if let Some(od) = fk.on_delete {
+        sql.push_str(&format!(" ON DELETE {}", od.sql()));
+    }
+    sql
+}
+
 pub fn create_table_sql(t: &TableDef) -> String {
     let auto = t.auto_id();
     let mut lines: Vec<String> = t.columns.iter().map(|c| column_sql(c, auto)).collect();
@@ -58,16 +72,11 @@ pub fn create_table_sql(t: &TableDef) -> String {
     }
     for c in &t.columns {
         if let Some(fk) = &c.references {
-            let mut line = format!(
-                "FOREIGN KEY ({}) REFERENCES {}({})",
+            lines.push(format!(
+                "FOREIGN KEY ({}) {}",
                 quote_ident(&c.name),
-                quote_ident(&fk.table),
-                quote_ident(&fk.column)
-            );
-            if let Some(od) = fk.on_delete {
-                line.push_str(&format!(" ON DELETE {}", od.sql()));
-            }
-            lines.push(line);
+                references_sql(fk)
+            ));
         }
     }
 

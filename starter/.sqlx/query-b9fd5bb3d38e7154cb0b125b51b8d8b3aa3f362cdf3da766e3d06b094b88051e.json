@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "INSERT INTO \"contacts\" (\"name\", \"email\", \"company\", \"phone\", \"notes\") VALUES (?, ?, ?, ?, ?) RETURNING \"id\" as \"id!: i64\", \"name\" as \"name!: String\", \"email\" as \"email: String\", \"company\" as \"company: String\", \"phone\" as \"phone: String\", \"notes\" as \"notes: String\", \"created_at\" as \"created_at!: ::sqlx::types::chrono::NaiveDateTime\"",
+  "query": "SELECT \"id\" as \"id!: i64\", \"name\" as \"name!: String\", \"email\" as \"email: String\", \"company\" as \"company: String\", \"phone\" as \"phone: String\", \"notes\" as \"notes: String\", \"owner_id\" as \"owner_id: i64\", \"created_at\" as \"created_at!: ::sqlx::types::chrono::NaiveDateTime\" FROM \"contacts\" WHERE \"id\" = ?",
   "describe": {
     "columns": [
       {
@@ -34,13 +34,18 @@
         "type_info": "Text"
       },
       {
-        "name": "created_at!: ::sqlx::types::chrono::NaiveDateTime",
+        "name": "owner_id: i64",
         "ordinal": 6,
+        "type_info": "Integer"
+      },
+      {
+        "name": "created_at!: ::sqlx::types::chrono::NaiveDateTime",
+        "ordinal": 7,
         "type_info": "Datetime"
       }
     ],
     "parameters": {
-      "Right": 5
+      "Right": 1
     },
     "nullable": [
       false,
@@ -49,8 +54,9 @@
       true,
       true,
       true,
+      true,
       false
     ]
   },
-  "hash": "d77c3612d686bc943bd984dc38521f2afe388df0c37383c8b4f1171d3ce027cc"
+  "hash": "b9fd5bb3d38e7154cb0b125b51b8d8b3aa3f362cdf3da766e3d06b094b88051e"
 }
