@@ -1,7 +1,7 @@
 {
   "name": "fse-theme-default",
-  "version": "0.4.0",
-  "description": "Default theme for full_stack_engine apps — a complete Astro project: app shell, design system, auth pages, emails and the generic metadata-driven CRUD pages. Extend it with a child theme.",
+  "version": "0.5.0",
+  "description": "Default theme for full_stack_engine apps \u2014 a complete Astro project: app shell, design system, auth pages, emails and the generic metadata-driven CRUD pages. Extend it with a child theme.",
   "type": "module",
   "license": "MIT OR Apache-2.0",
   "repository": {
@@ -25,7 +25,7 @@
   },
   "peerDependencies": {
     "astro": ">=7.0.0",
-    "fse-ssr": ">=0.2.0"
+    "fse-ssr": ">=0.3.0"
   },
   "devDependencies": {
     "@astrojs/check": "^0.9.9",
