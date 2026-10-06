@@ -11,9 +11,11 @@ export interface FseSsrOptions {
   /** Locale file (without extension) read to type `t.*`. Default: `"en"`. */
   defaultLocale?: string;
   /**
-   * Where `fse sync` extracts module frontends, relative to the project
-   * root. Default: the app's `.fse/modules`, found like `locales`. Each `<name>/frontend/pages` layers
-   * below every theme's pages.
+   * Where `fse sync` writes the modules index (`modules.json`), relative to
+   * the project root. Default: the app's `.fse/modules`, found like
+   * `locales`. Each module's `theme/src` layers between the project and its
+   * parent themes (pages, components, slots); its `theme/public` is served
+   * at `/modules/<name>/`.
    */
   modulesDir?: string;
   /**
@@ -31,3 +33,4 @@ export interface FseSsrOptions {
  * WordPress-style theme inheritance driven by the project's `theme.json`.
  */
 export default function fseSsr(options?: FseSsrOptions): AstroIntegration;
+

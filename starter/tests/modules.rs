@@ -99,3 +99,40 @@ async fn contacts_go_out_and_come_back_as_csv() {
          Alan Turing;;;"
     );
 }
+
+#[actix_web::test]
+async fn the_modules_pages_and_theme_parts_are_part_of_the_theme() {
+    let app = TestApp::new(starter::app()).await;
+    let manager = app.user("manager@test.dev", AppRole::Manager).await;
+    let user = app.user("user@test.dev", AppRole::User).await;
+    starter::insert!(
+        Contact,
+        &app.db,
+        name = "Grace Hopper".to_string(),
+        company = Some("Navy".to_string())
+    )
+    .await
+    .unwrap();
+
+    // A module page, built into the app's theme with the app's layout (its
+    // sidebar holds the app's own slot links).
+    let res = app.get("/contacts").as_user(&manager).send().await;
+    assert_eq!(res.status, 200);
+    assert!(res.body.contains("Address book") && res.body.contains("Grace Hopper"));
+    assert!(res.body.contains("my-orders"), "app sidebar links");
+    assert_eq!(app.get("/contacts").as_user(&user).send().await.status, 404);
+
+    // A dashboard slot contribution, filled by the module's page context
+    // for readers only, with the module's own public file.
+    // (The widget's text is also in the page's translations, so the icon
+    // marks the widget itself.)
+    let widget = r#"src="/modules/contacts/contacts.svg""#;
+    let home = app.get("/").as_user(&manager).send().await;
+    assert!(home.body.contains(widget), "widget");
+    assert!(home.body.contains(">1</p>"), "the count");
+    let home = app.get("/").as_user(&user).send().await;
+    assert!(!home.body.contains(widget));
+    let icon = app.get("/modules/contacts/contacts.svg").send().await;
+    assert_eq!(icon.status, 200);
+    assert!(icon.body.starts_with("<svg"));
+}

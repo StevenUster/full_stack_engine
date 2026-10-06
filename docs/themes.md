@@ -179,7 +179,7 @@ themes/my-app/
 ├── tsconfig.json         paths: { "@parent/*": ["./node_modules/fse-theme-default/src/*"] }
 └── src/
     ├── pages/            the app's own pages; a same-path page overrides the parent's
-    ├── components/SidebarLinks.astro   override → shows up in every inherited page
+    ├── slots/sidebar-links/MyLinks.astro   slot contribution → in every inherited page
     └── styles/global.css override → recolors every inherited page
 
 themes/my-app-dark/       a child of the theme above
@@ -191,8 +191,37 @@ themes/my-app-dark/       a child of the theme above
                           so Tailwind sees the classes of the parent's pages
 ```
 
-The default theme's extension points are listed in its
+Add `"@theme/*": ["./src/*", "./node_modules/fse-theme-default/src/*"]` to
+the paths too: `@theme/...` is the most specific theme's version of a file.
+
+**Slots** are extension points several layers fill at once: every
+`src/slots/<slot>/<Name>.astro` is rendered where the theme puts
+`<Slot name="<slot>" />` (`import Slot from "fse-ssr/Slot.astro"`). The
+default theme's slots and other extension points are listed in its
 [README](../fse-theme-default/README.md).
+
+## Modules in the theme
+
+An app's modules (see [modules-plan.md](modules-plan.md)) bring theme
+sources in a `theme/` folder — `src/pages`, `src/components`, `src/slots`,
+`public/` — that the app's active theme builds in. `fse sync` (run by
+`fse module add/remove`) writes `.fse/modules/modules.json`, the index the
+build reads: a module inside the app folder is used in place, any other is
+copied next to the index — commit `.fse/modules/`. In the build, modules
+layer between the theme and its parents:
+
+- pages: theme > modules > parent themes,
+- parts: a module file at a parent's `src/` path overrides it for every
+  page; the theme overrides a module's file the same way,
+- module pages use the app's look through `@theme/layouts/Layout.astro`,
+- `public/` is served at `/modules/<name>/`, locales join the `t.*` types,
+  and module sources are added to Tailwind's `@source`.
+
+The built `theme.json` names the modules it contains; the framework refuses
+to boot when an enabled module with theme sources is missing from the
+active theme — rebuild the theme after `fse module add`. An app without a
+theme of its own needs one (extending `fse-theme-default`) to show module
+pages.
 
 ## Child themes without Astro
 

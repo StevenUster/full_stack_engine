@@ -181,9 +181,13 @@ pub fn load_schema(module: &ModuleInfo) -> Result<Schema> {
     }
 }
 
-/// `fse sync`: refreshes `.fse/modules/<name>/frontend/` from every
-/// enabled module's `frontend/` sources. The whole `.fse/modules/`
-/// directory is regenerated, so removed modules disappear.
+/// `fse sync`: writes `.fse/modules/modules.json` — the enabled modules in
+/// order, with where the theme build finds each one's `theme/` (pages,
+/// components, slots, public files) and `locales/`. A module inside the app
+/// folder is used in place, so editing it needs no sync; any other (crates.io,
+/// git, a path outside the app) is copied next to the index, which makes the
+/// committed `.fse/modules/` all a theme build — Docker's included — needs.
+/// The directory is regenerated wholesale, so removed modules disappear.
 pub fn sync(root: &Path, cfg: &OrmConfig) -> Result<()> {
     let modules = discover(root, cfg)?;
     let base = root.join(".fse/modules");
@@ -191,27 +195,59 @@ pub fn sync(root: &Path, cfg: &OrmConfig) -> Result<()> {
         fs::remove_dir_all(&base).wrap_err_with(|| format!("cannot clear {}", base.display()))?;
     }
     if modules.is_empty() {
-        println!("no modules enabled (fse.toml [modules] enabled).");
         return Ok(());
     }
+    fs::create_dir_all(&base).wrap_err_with(|| base.display().to_string())?;
+    let root = root
+        .canonicalize()
+        .wrap_err_with(|| root.display().to_string())?;
+    let mut entries = Vec::new();
     for module in &modules {
-        let src = module.dir.join("frontend");
-        if !src.exists() {
-            continue;
-        }
-        let dest = base.join(&module.name).join("frontend");
-        copy_dir(&src, &dest)?;
-        println!("{}: frontend synced to {}", module.name, dest.display());
+        let dir = module
+            .dir
+            .canonicalize()
+            .unwrap_or_else(|_| module.dir.clone());
+        let in_app = module.local && dir.starts_with(&root);
+        let place = |sub: &str| -> Result<Option<String>> {
+            let src = dir.join(sub);
+            if !src.is_dir() {
+                return Ok(None);
+            }
+            if in_app {
+                let rel = src.strip_prefix(&root).expect("inside the app");
+                return Ok(Some(format!("../../{}", rel.to_string_lossy())));
+            }
+            copy_dir(&src, &base.join(&module.name).join(sub))?;
+            Ok(Some(format!("{}/{sub}", module.name)))
+        };
+        let theme = place("theme")?;
+        let locales = place("locales")?;
+        entries.push(serde_json::json!({
+            "name": module.name,
+            "version": module.version,
+            "theme": theme,
+            "locales": locales,
+        }));
     }
+    let index = serde_json::json!({ "version": 1, "modules": entries });
+    let mut json = serde_json::to_string_pretty(&index).expect("json");
+    json.push('\n');
+    fs::write(base.join("modules.json"), json)
+        .wrap_err("cannot write .fse/modules/modules.json")?;
     Ok(())
 }
 
+/// Copies a source tree, minus build output and installed packages.
 fn copy_dir(src: &Path, dest: &Path) -> Result<()> {
     fs::create_dir_all(dest).wrap_err_with(|| dest.display().to_string())?;
     for entry in fs::read_dir(src).wrap_err_with(|| src.display().to_string())? {
         let entry = entry.wrap_err_with(|| src.display().to_string())?;
+        let name = entry.file_name();
+        if ["node_modules", "dist", ".astro"].contains(&name.to_string_lossy().as_ref()) {
+            continue;
+        }
         let from = entry.path();
-        let to = dest.join(entry.file_name());
+        let to = dest.join(&name);
         if from.is_dir() {
             copy_dir(&from, &to)?;
         } else {

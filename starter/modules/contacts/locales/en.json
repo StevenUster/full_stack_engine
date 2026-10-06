@@ -11,5 +11,11 @@
         "created_at": "Added"
       }
     }
+  },
+  "contacts_module": {
+    "directory": "Address book",
+    "export": "Download as CSV",
+    "empty": "No contacts yet.",
+    "widget": "contacts in the address book"
   }
 }

@@ -210,6 +210,7 @@ async fn fingerprinted_assets_are_cached_forever_and_others_are_not() {
         parent: None,
         version: None,
         description: None,
+        modules: Vec::new(),
     })
     .with_file("index.html", "hi")
     .with_file("_astro/app.CwkyWajQ.css", "body{}")
@@ -268,6 +269,7 @@ async fn health_and_readiness_probes_answer_separately() {
         parent: None,
         version: None,
         description: None,
+        modules: Vec::new(),
     })
     .with_file("index.html", "hi");
 

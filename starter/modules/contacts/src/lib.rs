@@ -39,6 +39,7 @@ pub fn module() -> ModuleDef {
         .locales(&LOCALES)
         .config::<ContactsConfig>()
         .routes(services::configure)
+        .page_context("index", services::directory::dashboard_widget)
         .command(
             "import-contacts",
             "Import contacts from a CSV file: name, email, company",

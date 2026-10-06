@@ -1,0 +1,43 @@
+---
+/**
+ * `/contacts` (services/directory.rs): the address book as cards. A module
+ * page, built into the app's active theme — `@theme/...` is the app's
+ * version of the layout and components, so it looks like the app's own.
+ */
+import Card from "@theme/components/Card.astro";
+import Header from "@theme/components/Header.astro";
+import Layout from "@theme/layouts/Layout.astro";
+import { ssr } from "fse-ssr/ssr";
+
+interface DirectoryPage {
+  contacts: { name: string; email: string | null; company: string | null }[];
+}
+
+const { t, contacts, lang_prefix } = ssr<DirectoryPage & { lang_prefix: string }>();
+---
+
+<Layout title={t.contacts_module.directory}>
+  <main class="w-full max-w-5xl">
+    <Header>{t.contacts_module.directory}</Header>
+    <p class="mb-4 text-sm">
+      <a class="text-primary-600 hover:underline" href={`${lang_prefix}/contacts/export.csv`}>
+        {t.contacts_module.export}
+      </a>
+    </p>
+    {contacts.length === 0 ? (
+      <p class="text-sm text-secondary-500">{t.contacts_module.empty}</p>
+    ) : (
+      <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+        {contacts.map((contact) => (
+          <Card>
+            <h2 class="text-base font-bold text-secondary-900">{contact.name}</h2>
+            {contact.company && <p class="text-sm text-secondary-600">{contact.company}</p>}
+            {contact.email && (
+              <a class="text-sm text-primary-600" href={`mailto:${contact.email}`}>{contact.email}</a>
+            )}
+          </Card>
+        ))}
+      </div>
+    )}
+  </main>
+</Layout>

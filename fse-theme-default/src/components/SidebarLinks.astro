@@ -1,10 +1,17 @@
 ---
 /**
  * Extension point: app-specific sidebar entries, rendered between "Home"
- * and the generated model links. Empty in the default theme — a child theme
- * overrides this file (same path under its src/) to add its own links:
+ * and the generated model links. Filled through the `sidebar-links` slot:
+ * every `src/slots/sidebar-links/*.astro` of a child theme or a module is
+ * rendered here, so several can add links side by side:
  *
- *   import NavLink from "@parent/components/NavLink.astro";
+ *   // src/slots/sidebar-links/Products.astro
+ *   import NavLink from "@theme/components/NavLink.astro";
  *   <NavLink href="/products" label={t.nav.products}>…icon…</NavLink>
+ *
+ * Overriding this file instead replaces every contribution.
  */
+import Slot from "fse-ssr/Slot.astro";
 ---
+
+<Slot name="sidebar-links" />

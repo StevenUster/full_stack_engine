@@ -48,24 +48,112 @@ pub(crate) fn expand(input: TokenStream) -> syn::Result<TokenStream> {
         None => Vec::new(),
     };
 
+    let (synced, with_theme) = check_synced(&manifest, &enabled).map_err(|msg| error(&msg))?;
+
     // A proc macro's own file reads aren't tracked by cargo; `include_bytes!`
-    // is — so enabling a module recompiles the app.
-    let track = raw.is_some().then(|| {
-        let path = toml_path.to_string_lossy().into_owned();
-        quote! { const _: &[u8] = include_bytes!(#path); }
-    });
+    // is — so enabling a module (or syncing) recompiles the app.
+    let track = raw
+        .is_some()
+        .then_some(toml_path)
+        .into_iter()
+        .chain(synced)
+        .map(|path| {
+            let path = path.to_string_lossy().into_owned();
+            quote! { const _: &[u8] = include_bytes!(#path); }
+        });
     let defs = enabled.iter().map(|module| {
         let krate = format_ident!("{}", module.package.replace('-', "_"));
         let name = &module.package;
         let config = &module.config;
-        quote! { ::#krate::module().app_config(#name, #config) }
+        let theme = with_theme
+            .contains(&module.package)
+            .then(|| quote! { .has_theme() });
+        quote! { ::#krate::module().app_config(#name, #config) #theme }
     });
     Ok(quote! {
         {
-            #track
+            #(#track)*
             ::std::vec![#(#defs),*]
         }
     })
+}
+
+/// The theme build reads `.fse/modules/modules.json` (written by
+/// `fse sync`, which `fse module add/remove` run); a stale one would build
+/// the theme without a module's pages, or with an old version's. Checked
+/// against `[modules] enabled` and, for versions, the app's `Cargo.lock`.
+/// Returns the files read, for tracking, and the modules with theme
+/// sources.
+fn check_synced(
+    manifest: &std::path::Path,
+    enabled: &[Enabled],
+) -> Result<(Vec<PathBuf>, Vec<String>), String> {
+    if enabled.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let index_path = manifest.join(".fse/modules/modules.json");
+    let stale = |why: String| format!("{why} — run `fse sync` (and commit .fse/modules)");
+    let raw = std::fs::read_to_string(&index_path)
+        .map_err(|_| stale(".fse/modules/modules.json is missing".into()))?;
+    let index: serde_json::Value = serde_json::from_str(&raw)
+        .map_err(|e| stale(format!(".fse/modules/modules.json is invalid: {e}")))?;
+    let synced: Vec<(&str, &str)> = index["modules"]
+        .as_array()
+        .map(|list| {
+            list.iter()
+                .map(|m| {
+                    (
+                        m["name"].as_str().unwrap_or(""),
+                        m["version"].as_str().unwrap_or(""),
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let with_theme: Vec<String> = index["modules"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|m| m["theme"].is_string())
+        .filter_map(|m| m["name"].as_str().map(str::to_string))
+        .collect();
+    let names: Vec<&str> = synced.iter().map(|(name, _)| *name).collect();
+    let wanted: Vec<&str> = enabled.iter().map(|m| m.package.as_str()).collect();
+    if names != wanted {
+        return Err(stale(format!(
+            ".fse/modules lists [{}], fse.toml enables [{}]",
+            names.join(", "),
+            wanted.join(", ")
+        )));
+    }
+
+    let mut read = vec![index_path];
+    let lock_path = manifest.join("Cargo.lock");
+    if let Ok(lock) = std::fs::read_to_string(&lock_path)
+        && let Ok(lock) = lock.parse::<toml::Table>()
+    {
+        let packages = lock
+            .get("package")
+            .and_then(toml::Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        for (name, version) in &synced {
+            let locked: Vec<&str> = packages
+                .iter()
+                .filter(|p| p.get("name").and_then(toml::Value::as_str) == Some(name))
+                .filter_map(|p| p.get("version").and_then(toml::Value::as_str))
+                .collect();
+            if let [locked] = locked.as_slice()
+                && locked != version
+            {
+                return Err(stale(format!(
+                    "module `{name}` is {locked} in Cargo.lock, but .fse/modules has {version}"
+                )));
+            }
+        }
+        read.push(lock_path);
+    }
+    Ok((read, with_theme))
 }
 
 fn error(msg: &str) -> syn::Error {
@@ -150,6 +238,47 @@ mod tests {
         assert_eq!(enabled[0].config, "");
         assert_eq!(enabled[1].package, "fse-shop");
         assert_eq!(enabled[1].config.trim(), "currency = \"EUR\"");
+    }
+
+    #[test]
+    fn the_module_index_must_match_fse_toml_and_cargo_lock() {
+        let root = std::env::temp_dir().join(format!("fse-modules-index-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".fse/modules")).unwrap();
+        let enabled = parse_config("[modules]\nenabled = [\"crm\"]\n").unwrap();
+        assert!(check_synced(&root, &[]).unwrap().0.is_empty());
+
+        let err = check_synced(&root, &enabled).unwrap_err();
+        assert!(err.contains("missing") && err.contains("fse sync"), "{err}");
+
+        let index = |name: &str, version: &str| {
+            std::fs::write(
+                root.join(".fse/modules/modules.json"),
+                format!(r#"{{"version":1,"modules":[{{"name":"{name}","version":"{version}"}}]}}"#),
+            )
+            .unwrap();
+        };
+        index("shop", "1.0.0");
+        assert!(
+            check_synced(&root, &enabled)
+                .unwrap_err()
+                .contains("[shop]")
+        );
+
+        index("crm", "1.0.0");
+        std::fs::write(
+            root.join("Cargo.lock"),
+            "version = 4\n\n[[package]]\nname = \"crm\"\nversion = \"1.1.0\"\n",
+        )
+        .unwrap();
+        let err = check_synced(&root, &enabled).unwrap_err();
+        assert!(err.contains("1.1.0 in Cargo.lock"), "{err}");
+
+        index("crm", "1.1.0");
+        let (read, with_theme) = check_synced(&root, &enabled).unwrap();
+        assert_eq!(read.len(), 2);
+        assert!(with_theme.is_empty());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

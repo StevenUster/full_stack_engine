@@ -33,7 +33,8 @@ A child theme overrides any file under `src/` by creating the same path in
 its own `src/` — the parent's pages then use the child's version:
 
 - `src/layouts/Layout.astro` — the whole shell,
-- `src/components/SidebarLinks.astro` — app-specific sidebar entries (empty here),
+- `src/components/SidebarLinks.astro` — app-specific sidebar entries (renders
+  the `sidebar-links` slot; overriding it replaces every contribution),
 - `src/components/Logo.astro` — the logo in the sidebar, mobile header and
   auth pages (or replace just `src/assets/logo.svg`),
 - `src/components/Head.astro` — extra `<head>` tags on every page (favicon,
@@ -41,7 +42,23 @@ its own `src/` — the parent's pages then use the child's version:
 - `src/styles/global.css` — the Tailwind root (import `src/styles/theme.css`
   and override tokens after it).
 
-`@parent/...` imports the parent's original file (e.g. to wrap it).
+`@parent/...` imports the parent's original file (e.g. to wrap it);
+`@theme/...` the most specific theme's version of a file.
+
+### Slots
+
+Where several child themes and modules add to one place, the theme has a
+slot: every `src/slots/<slot>/<Name>.astro` of the child theme and of the
+app's modules is rendered there (this theme's first, modules next, the
+child last; a same-named file of a more specific layer replaces the other):
+
+- `sidebar-links` — sidebar entries between "Home" and the model links,
+- `settings-sections` — sections of the settings page (data through
+  `page_context("settings", ...)`),
+- `head` — extra `<head>` tags,
+- `dashboard` — widgets below the home page's model cards,
+- `record-panels` — panels below a generated record form (check
+  `meta.table`).
 
 ## Development
 

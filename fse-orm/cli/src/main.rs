@@ -44,8 +44,8 @@ Modules are crates that add models, routes, pages and more to the app.
 or a local folder such as modules/crm: it adds the cargo dependency and
 enables it under [modules] in fse.toml, which `full_stack_engine::modules!()`
 reads at compile time. Their shipped schema snapshots merge into
-`fse migrate`; `fse sync` extracts their frontend sources into
-.fse/modules/ for the theme build. `fse module remove` disables one and
+`fse migrate`; `fse sync` (run by add/remove) indexes their theme/ and
+locales/ in .fse/modules/ for the theme build — commit that folder. `fse module remove` disables one and
 keeps its tables and data.
 
 OPTIONS:
@@ -190,6 +190,10 @@ fn main() -> Result<()> {
         Some("sync") => {
             let cfg = config::load(&root)?;
             modules::sync(&root, &cfg)?;
+            println!(
+                "synced {} module(s) into .fse/modules — commit it, the theme build reads it.",
+                cfg.modules.len()
+            );
         }
         Some("module") => module_command(&root, &args[1..])?,
         None | Some("help") | Some("--help") | Some("-h") => print!("{HELP}"),

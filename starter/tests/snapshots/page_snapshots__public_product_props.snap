@@ -133,6 +133,12 @@ expression: "serde_json::to_string_pretty(&props).unwrap()"
       "save": "Save",
       "send": "Send"
     },
+    "contacts_module": {
+      "directory": "Address book",
+      "empty": "No contacts yet.",
+      "export": "Download as CSV",
+      "widget": "contacts in the address book"
+    },
     "dashboard": {
       "manage": "Manage entries",
       "signed_out": "Sign in to manage your data."

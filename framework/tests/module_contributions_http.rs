@@ -194,3 +194,24 @@ async fn boot_refuses_missing_dependencies_and_bad_config() {
         .unwrap();
     assert!(err.contains("[modules.fse-shop]"), "{err}");
 }
+
+#[actix_web::test]
+async fn boot_refuses_a_theme_built_without_a_modules_sources() {
+    let shop = || shop().app_config("fse-shop", "").has_theme();
+    let err = TestApp::try_new(app(shop())).await.err().unwrap();
+    assert!(
+        err.contains("module `fse-shop` has theme sources") && err.contains("`test`"),
+        "{err}"
+    );
+
+    // A theme built with the module (fse-ssr writes `modules` into its
+    // theme.json) boots.
+    let built = Theme::new(
+        serde_json::from_value(json!({ "name": "built", "modules": ["fse-shop"] })).unwrap(),
+    );
+    let app = FrameworkApp::new()
+        .theme(built)
+        .modules([shop()])
+        .models::<AppRole>();
+    assert!(TestApp::try_new(app).await.is_ok());
+}

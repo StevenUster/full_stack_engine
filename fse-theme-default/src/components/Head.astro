@@ -2,8 +2,12 @@
 /**
  * Extension point: extra <head> tags for every page (favicon, fonts, meta
  * tags). A child theme overrides this file; its version replaces this one,
- * so it should link its own favicon too.
+ * so it should link its own favicon too. Tags that only add (a module's
+ * stylesheet, a meta tag) go into the `head` slot instead:
+ * `src/slots/head/*.astro`.
  */
+import Slot from "fse-ssr/Slot.astro";
 ---
 
 <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+<Slot name="head" />

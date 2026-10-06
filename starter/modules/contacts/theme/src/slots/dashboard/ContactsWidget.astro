@@ -1,0 +1,29 @@
+---
+/**
+ * The home page's `dashboard` slot: how many contacts there are, for users
+ * who may read them. The count comes from the module's
+ * `page_context("index", ...)`; the icon is the module's own public file,
+ * served at /modules/contacts/.
+ */
+import Card from "@theme/components/Card.astro";
+import { ssr } from "fse-ssr/ssr";
+
+const { t, contacts_widget, lang_prefix } = ssr<{
+  contacts_widget?: { total: number };
+  lang_prefix: string;
+}>();
+---
+
+{contacts_widget && (
+  <a class="mt-6 block max-w-sm" href={`${lang_prefix}/contacts`}>
+    <Card hover>
+      <div class="flex items-center gap-3">
+        <img src="/modules/contacts/contacts.svg" alt="" width="24" height="24" />
+        <div>
+          <p class="text-2xl font-bold text-secondary-900">{contacts_widget.total}</p>
+          <p class="text-sm text-secondary-500">{t.contacts_module.widget}</p>
+        </div>
+      </div>
+    </Card>
+  </a>
+)}

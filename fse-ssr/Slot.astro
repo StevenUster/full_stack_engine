@@ -1,0 +1,22 @@
+---
+/**
+ * Renders every contribution to one slot: the `src/slots/<name>/*.astro`
+ * files of the parent themes, the app's modules and the project, in that
+ * order (see the integration's `collectSlots`). Extra props are passed on
+ * to each contribution.
+ *
+ *   import Slot from "fse-ssr/Slot.astro";
+ *   <Slot name="sidebar-links" />
+ */
+import slots from "fse-ssr:slots";
+
+interface Props {
+  name: string;
+  [prop: string]: unknown;
+}
+
+const { name, ...props } = Astro.props;
+const contributions = (slots as Record<string, any[]>)[name] ?? [];
+---
+
+{contributions.map((Contribution) => <Contribution {...props} />)}

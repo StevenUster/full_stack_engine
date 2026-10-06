@@ -56,6 +56,10 @@ pub struct ThemeManifest {
     pub version: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    /// The app's modules (cargo package names) whose theme sources this
+    /// build contains — written into the built manifest by fse-ssr.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub modules: Vec<String>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -613,6 +617,7 @@ mod tests {
             parent: parent.map(str::to_string),
             version: None,
             description: None,
+            modules: Vec::new(),
         })
     }
 

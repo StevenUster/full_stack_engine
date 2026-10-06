@@ -1,0 +1,11 @@
+{
+  "modules": [
+    {
+      "locales": "../../modules/contacts/locales",
+      "name": "contacts",
+      "theme": "../../modules/contacts/theme",
+      "version": "0.1.0"
+    }
+  ],
+  "version": 1
+}

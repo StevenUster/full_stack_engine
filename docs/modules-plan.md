@@ -176,7 +176,29 @@ Original plan:
   `CommandCtx` = db, config, mailer, themes, args. `./app --help` lists
   them; `--hash-password` and `test_email` become commands.
 
-### 4. Theme layer
+### 4. Theme layer — DONE (2026-10-06)
+
+Delivered: a module's `theme/` (`src/pages`, `src/components`,
+`src/slots`, `public/`) builds into the app's active theme. `fse sync`
+writes `.fse/modules/modules.json` instead of copying `frontend/`: a module
+inside the app folder is used **in place** (live edits, nothing to drift),
+any other is copied next to the index. fse-ssr layers sources project >
+modules > parent themes (pages and parts), adds `@theme/...` (most specific
+layer's file), slots (`fse-ssr/Slot.astro`, a virtual module of every
+`src/slots/<slot>/*.astro`), serves/copies `public/` at `/modules/<name>/`,
+merges module locales into the `t.*` types and injects module sources into
+Tailwind's `@source` (at load time — Tailwind's plugin compiles in the
+first transform). The default theme has five slots (`sidebar-links`,
+`settings-sections`, `head`, `dashboard`, `record-panels`); the starter's
+SidebarLinks override became a slot contribution. Two compile/boot checks:
+`modules!()` fails when `.fse/modules` doesn't match `[modules] enabled` or
+Cargo.lock's versions ("run `fse sync`"), and boot fails when an enabled
+module with theme sources is missing from the active theme's built
+`theme.json` (`modules`, written by fse-ssr). The contacts module has a
+page (`/contacts`), a dashboard widget fed by its `page_context("index")`,
+and an icon in `public/`; Dockerfile copies `.fse` and `modules`.
+
+Original plan:
 - `fse sync` copies `theme/` (pages, components, slots, public, locales'
   shape) to `.fse/modules/<name>/`; `fse module add` and the dev runner run
   it; a test fails when `.fse/modules` drifts from the installed modules.

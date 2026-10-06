@@ -1,10 +1,11 @@
 ---
 /**
- * Override example: the parent's (empty) sidebar extension point. Because
- * this file exists at the same path as the parent's, every inherited page's
- * sidebar renders these links — no need to copy the parent's Sidebar.
+ * Slot example: the theme's sidebar renders every
+ * `src/slots/sidebar-links/*.astro` — this theme's and its modules' — so
+ * every inherited page gets these links without copying the parent's
+ * Sidebar, and modules can add their own next to them.
  */
-import NavLink from "@parent/components/NavLink.astro";
+import NavLink from "@theme/components/NavLink.astro";
 import { ssr } from "fse-ssr/ssr";
 
 const { t, user, lang_prefix } = ssr<{ user?: { id: number }; lang_prefix: string }>();

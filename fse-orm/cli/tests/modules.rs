@@ -118,8 +118,19 @@ async fn add_migrate_remove_and_add_again() {
         manifest
     );
 
+    write(&root, "modules/crm/theme/src/pages/crm.astro", "CRM");
     add(&root, "crm").unwrap();
     add(&root, "shop").unwrap();
+    // `fse module add` then syncs the index the theme build reads: a module
+    // inside the app is used in place.
+    modules::sync(&root, &config::load(&root).unwrap()).unwrap();
+    let index: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(root.join(".fse/modules/modules.json")).unwrap())
+            .unwrap();
+    assert_eq!(index["modules"][0]["name"], "crm");
+    assert_eq!(index["modules"][0]["theme"], "../../modules/crm/theme");
+    assert_eq!(index["modules"][1]["name"], "shop");
+    assert!(index["modules"][1]["theme"].is_null());
     let cargo = fs::read_to_string(root.join("Cargo.toml")).unwrap();
     assert!(
         cargo.contains("crm = { version = \"0.1.0\", path = \"modules/crm\" }"),

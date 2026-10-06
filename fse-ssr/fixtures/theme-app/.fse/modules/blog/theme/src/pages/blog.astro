@@ -1,0 +1,13 @@
+---
+// A module-contributed page (as `fse sync` indexes it). Imports the app's
+// layout through @theme — the most specific theme's file — to prove
+// cross-layer resolution; uses a class only module sources contain.
+import Layout from "@theme/layouts/Layout.astro";
+import { ssr } from "fse-ssr/ssr";
+
+const { t } = ssr<{ blog_title: string }>();
+---
+
+<Layout title="Blog">
+  <h1 class="tracking-[0.42em]">MODULE-BLOG-PAGE {t.model_ui.new ?? "New"}</h1>
+</Layout>

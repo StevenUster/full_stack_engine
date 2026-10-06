@@ -2,11 +2,14 @@
 /**
  * Extension point: the app's own sections of the settings page, rendered
  * between "account security" and "delete account". The default shows the
- * account's name. A child theme overrides this file to put its own forms
- * here (a profile, preferences, ...) — the data comes from the app through
- * `FrameworkApp::page_context("settings", ...)`, and its POST handlers
- * re-render the page with `auth_module::settings_context`.
+ * account's name, followed by the `settings-sections` slot: every
+ * `src/slots/settings-sections/*.astro` of a child theme or a module (a
+ * profile, preferences, ...). Their data comes through
+ * `page_context("settings", ...)` (app or module), and POST handlers
+ * re-render the page with `auth_module::settings_context`. Overriding this
+ * file replaces the default and every contribution.
  */
+import Slot from "fse-ssr/Slot.astro";
 import { ssr } from "fse-ssr/ssr";
 import type { SettingsPage } from "../types/pages";
 
@@ -25,3 +28,5 @@ const { t, first_name, last_name } = ssr<SettingsPage>();
   </div>
 </div>
 )}
+
+<Slot name="settings-sections" />

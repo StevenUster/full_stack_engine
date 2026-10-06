@@ -1,10 +1,21 @@
 {
   "extends": "astro/tsconfigs/strict",
-  "include": [".astro/types.d.ts", "**/*"],
-  "exclude": ["dist"],
+  "include": [
+    ".astro/types.d.ts",
+    "**/*"
+  ],
+  "exclude": [
+    "dist"
+  ],
   "compilerOptions": {
     "paths": {
-      "@parent/*": ["./node_modules/fse-theme-default/src/*"]
+      "@parent/*": [
+        "./node_modules/fse-theme-default/src/*"
+      ],
+      "@theme/*": [
+        "./src/*",
+        "./node_modules/fse-theme-default/src/*"
+      ]
     }
   }
 }

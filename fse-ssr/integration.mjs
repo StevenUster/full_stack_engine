@@ -222,7 +222,7 @@ function tsType(value) {
 // Generated into the *consuming* project's `.astro/` (Astro's own convention
 // for build-generated type files — gitignored, regenerated on every run),
 // never into this package, since the shape is app-specific.
-function generateTranslationTypes(rootUrl, localesPath, defaultLocale, logger) {
+function generateTranslationTypes(rootUrl, localesPath, defaultLocale, logger, moduleLocaleDirs = []) {
   const localeFile = fileURLToPath(new URL(`${localesPath}/${defaultLocale}.json`, rootUrl));
   const outFile = fileURLToPath(new URL("./.astro/fse-ssr-translations.d.ts", rootUrl));
   let locale;
@@ -231,6 +231,17 @@ function generateTranslationTypes(rootUrl, localesPath, defaultLocale, logger) {
   } catch (err) {
     logger.warn(`Could not read ${localeFile}: ${err.message} — t.* will be untyped.`);
     locale = null;
+  }
+  // Modules' keys too, layered the way the framework does: modules first,
+  // the app's file over them.
+  for (const dir of [...moduleLocaleDirs].reverse()) {
+    const file = join(dir, `${defaultLocale}.json`);
+    if (!locale || !existsSync(file)) continue;
+    try {
+      locale = deepMerge(JSON.parse(readFileSync(file, "utf8")), locale);
+    } catch (err) {
+      logger.warn(`Could not read ${file}: ${err.message}`);
+    }
   }
   const body = locale ? tsType(locale) : "Record<string, unknown>";
   // Declaration merging: augments the `Translations` interface this package
@@ -249,6 +260,17 @@ function generateTranslationTypes(rootUrl, localesPath, defaultLocale, logger) {
   }
   mkdirSync(dirname(outFile), { recursive: true });
   writeFileSync(outFile, content);
+}
+
+/** `over` deep-merged onto `base` (objects merge, everything else replaces). */
+function deepMerge(base, over) {
+  if (!base || typeof base !== "object" || Array.isArray(base)) return over;
+  if (!over || typeof over !== "object" || Array.isArray(over)) return over;
+  const out = { ...base };
+  for (const [key, value] of Object.entries(over)) {
+    out[key] = key in base ? deepMerge(base[key], value) : value;
+  }
+  return out;
 }
 
 /** Reads a `theme.json` manifest, or `null` when the directory has none. */
@@ -353,32 +375,60 @@ function resolveThemeChain(rootDir, logger) {
 
 const stripQuery = (id) => id.split("?")[0];
 
-/** Index of the chain layer whose `src/` contains `file`, or -1. */
-function layerOf(chain, file) {
-  return chain.findIndex((layer) => file === layer.srcDir || file.startsWith(layer.srcDir + sep));
+/** Index of the layer whose `src/` contains `file`, or -1. */
+function layerOf(layers, file) {
+  return layers.findIndex(
+    (layer) => file === layer.srcDir || file.startsWith(layer.srcDir + sep),
+  );
 }
 
 /**
- * WordPress-style template parts for Astro themes. When a file of an
- * ancestor theme imports another file of its own `src/` (a relative import
- * like `../components/Card.astro`), the most specific theme that has a file
- * at the same `src/`-relative path wins — so a child theme overrides a
- * parent's component, layout, stylesheet or asset just by creating it.
- *
- * `@parent/...` resolves to the `src/` of the importing theme's parent and
- * is never redirected, so an override can wrap the original it replaces.
+ * Every source layer, most specific first: the project, then the app's
+ * modules (in `fse.toml` order), then the parent themes. A file of a more
+ * specific layer at the same `src/`-relative path wins.
  */
-function themeResolverPlugin(chain) {
+function sourceLayers(chain, modules) {
+  return [
+    chain[0],
+    ...modules.filter((m) => m.srcDir).map((m) => ({ ...m, module: true })),
+    ...chain.slice(1),
+  ];
+}
+
+/**
+ * WordPress-style template parts for Astro themes. When a file of a less
+ * specific layer (a parent theme, a module) imports another file of its
+ * own `src/` (a relative import like `../components/Card.astro`), the most
+ * specific layer that has a file at the same `src/`-relative path wins — so
+ * a child theme overrides a parent's component, layout, stylesheet or
+ * asset just by creating it, and a module can do the same for its parent
+ * themes.
+ *
+ * `@parent/...` resolves to the `src/` of the importing theme's parent (a
+ * module's parent is the project's) and is never redirected, so an override
+ * can wrap the original it replaces. `@theme/...` is the most specific
+ * layer's file at that path — how a module page uses the app's layout.
+ */
+function themeResolverPlugin(chain, layers) {
   return {
     name: `${PKG_NAME}:themes`,
     enforce: "pre",
     async resolveId(source, importer, options) {
       if (!importer || source.startsWith("\0") || importer.startsWith("\0")) return null;
       const importerFile = stripQuery(importer);
-      const importerLayer = layerOf(chain, importerFile);
+      const importerLayer = layerOf(layers, importerFile);
+
+      if (source === "@theme" || source.startsWith("@theme/")) {
+        const rel = source.slice("@theme/".length);
+        for (const layer of layers) {
+          const candidate = join(layer.srcDir, rel);
+          if (existsSync(candidate)) return candidate;
+        }
+        this.error(`"${source}" imported from ${importerFile}: no theme has src/${rel}.`);
+      }
 
       if (source === "@parent" || source.startsWith("@parent/")) {
-        const own = Math.max(importerLayer, 0);
+        const own = Math.max(chain.indexOf(layers[importerLayer]), 0);
         const parent = chain[own + 1];
         if (!parent) {
           this.error(`"${source}" imported from ${importerFile}, but theme "${chain[own].name}" has no parent with Astro sources.`);
@@ -387,22 +437,150 @@ function themeResolverPlugin(chain) {
         return this.resolve(target, importer, { ...options, skipSelf: true });
       }
 
-      // Only ancestor files are redirected; the project's own imports and
-      // query-suffixed sub-requests (styles/scripts of one .astro) stay put.
+      // Only files of less specific layers are redirected; the project's
+      // own imports and query-suffixed sub-requests (styles/scripts of one
+      // .astro) stay put.
       if (importerLayer <= 0 || source.includes("?")) return null;
       const resolved = await this.resolve(source, importer, { ...options, skipSelf: true });
       if (!resolved || resolved.external) return resolved;
       const file = stripQuery(resolved.id);
-      const targetLayer = layerOf(chain, file);
+      const targetLayer = layerOf(layers, file);
       if (targetLayer < 0) return resolved;
-      const rel = relative(chain[targetLayer].srcDir, file);
+      const rel = relative(layers[targetLayer].srcDir, file);
       for (let i = 0; i < importerLayer; i++) {
-        const candidate = join(chain[i].srcDir, rel);
+        const candidate = join(layers[i].srcDir, rel);
         if (existsSync(candidate)) return candidate;
       }
       return resolved;
     },
   };
+}
+
+const SLOTS_ID = `${PKG_NAME}:slots`;
+const RESOLVED_SLOTS_ID = `\0${SLOTS_ID}`;
+
+/**
+ * Slots: extension points several layers fill at once. Every
+ * `src/slots/<slot>/<Name>.astro` of every layer is a contribution;
+ * `fse-ssr/Slot.astro` (`<Slot name="sidebar-links" />`) renders them in
+ * order — parent themes first, then modules, the project last. A more
+ * specific layer's file of the same name replaces the other's.
+ */
+function collectSlots(layers) {
+  const slots = new Map();
+  for (const layer of [...layers].reverse()) {
+    const dir = join(layer.srcDir, "slots");
+    if (!existsSync(dir)) continue;
+    for (const slot of readdirSync(dir, { withFileTypes: true })) {
+      if (!slot.isDirectory()) continue;
+      const files = readdirSync(join(dir, slot.name))
+        .filter((f) => f.endsWith(".astro"))
+        .sort();
+      if (!slots.has(slot.name)) slots.set(slot.name, new Map());
+      for (const file of files) {
+        slots.get(slot.name).set(file, join(dir, slot.name, file));
+      }
+    }
+  }
+  return slots;
+}
+
+function slotsPlugin(layers) {
+  return {
+    name: SLOTS_ID,
+    resolveId(id) {
+      return id === SLOTS_ID ? RESOLVED_SLOTS_ID : null;
+    },
+    load(id) {
+      if (id !== RESOLVED_SLOTS_ID) return null;
+      const imports = [];
+      const entries = [];
+      let i = 0;
+      for (const [slot, files] of collectSlots(layers)) {
+        const names = [];
+        for (const file of files.values()) {
+          imports.push(`import S${i} from ${JSON.stringify(file)};`);
+          names.push(`S${i}`);
+          i++;
+        }
+        entries.push(`${JSON.stringify(slot)}: [${names.join(", ")}]`);
+      }
+      return `${imports.join("\n")}\nexport default { ${entries.join(", ")} };\n`;
+    },
+  };
+}
+
+/**
+ * Tailwind only scans the project folder; module sources live elsewhere.
+ * Adds an `@source` for each to the stylesheet that loads Tailwind — when
+ * the file is *loaded*, because Tailwind's own plugin compiles it in the
+ * first `transform` and may come before this one.
+ */
+function moduleSourcesPlugin(modules) {
+  const sources = modules.filter((m) => m.srcDir).map((m) => m.srcDir);
+  return {
+    name: `${PKG_NAME}:module-sources`,
+    enforce: "pre",
+    load(id) {
+      if (!sources.length || id.includes("?") || !id.endsWith(".css")) return null;
+      let code;
+      try {
+        code = readFileSync(id, "utf8");
+      } catch {
+        return null;
+      }
+      if (!/@import\s+["']tailwindcss["']/.test(code)) return null;
+      const lines = sources.map((dir) => `@source ${JSON.stringify(dir)};`).join("\n");
+      return { code: `${code}\n/* ${PKG_NAME}: the app's modules */\n${lines}\n`, map: null };
+    },
+  };
+}
+
+const MIME = {
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".gif": "image/gif",
+  ".webp": "image/webp",
+  ".ico": "image/x-icon",
+  ".css": "text/css",
+  ".js": "text/javascript",
+  ".json": "application/json",
+  ".woff2": "font/woff2",
+  ".txt": "text/plain",
+};
+
+/**
+ * A module's `public/` is served at `/modules/<name>/` — by the dev server
+ * here, and copied into the build output for the framework.
+ */
+function moduleAssetsPlugin(modules) {
+  return {
+    name: `${PKG_NAME}:module-assets`,
+    configureServer(server) {
+      server.middlewares.use((req, res, next) => {
+        const match = /^\/modules\/([^/]+)\/(.+)$/.exec((req.url ?? "").split("?")[0]);
+        const module = match && modules.find((m) => m.name === match[1] && m.publicDir);
+        if (!module) return next();
+        const file = resolve(module.publicDir, decodeURIComponent(match[2]));
+        if (!file.startsWith(module.publicDir + sep) || !existsSync(file)) return next();
+        const ext = file.slice(file.lastIndexOf("."));
+        res.setHeader("Content-Type", MIME[ext] ?? "application/octet-stream");
+        res.end(readFileSync(file));
+      });
+    },
+  };
+}
+
+function copyDir(from, to) {
+  mkdirSync(to, { recursive: true });
+  for (const entry of readdirSync(from, { withFileTypes: true })) {
+    const src = join(from, entry.name);
+    const dest = join(to, entry.name);
+    if (entry.isDirectory()) copyDir(src, dest);
+    else copyFileSync(src, dest);
+  }
 }
 
 /** All page files under `dir`, as root-relative paths ("fse/list.astro"). */
@@ -451,23 +629,33 @@ function injectPagesLayer(pagesDir, appPagesDir, claimed, injectRoute) {
 }
 
 /**
- * Module layers: every `<modulesDir>/<name>/frontend/pages` (extracted by
- * `fse sync`), below every theme in priority, ordered by module name.
+ * The app's modules, in priority order, from `<modulesDir>/modules.json`
+ * (written by `fse sync` / `fse module add`). A local module's entry points
+ * at its own folder, a published one's at the copy `fse sync` made; paths
+ * are relative to the index. Each module's `theme/` holds `src/` (pages,
+ * components, slots) and `public/`.
  */
-function applyModules(modulesDir, rootUrl, appPagesDir, claimed, injectRoute) {
-  const base = resolve(fileURLToPath(rootUrl), modulesDir);
-  if (!existsSync(base)) return;
-  for (const entry of readdirSync(base, { withFileTypes: true }).sort((a, b) =>
-    a.name.localeCompare(b.name),
-  )) {
-    if (!entry.isDirectory()) continue;
-    injectPagesLayer(
-      join(base, entry.name, "frontend", "pages"),
-      appPagesDir,
-      claimed,
-      injectRoute,
-    );
+function readModules(modulesDir) {
+  const index = join(modulesDir, "modules.json");
+  if (!existsSync(index)) return [];
+  let parsed;
+  try {
+    parsed = JSON.parse(readFileSync(index, "utf8"));
+  } catch (err) {
+    throw new Error(`${PKG_NAME}: invalid ${index}: ${err.message}`);
   }
+  return (parsed.modules ?? []).map((m) => {
+    const themeDir = m.theme ? realDir(resolve(modulesDir, m.theme)) : null;
+    const sub = (name) =>
+      themeDir && existsSync(join(themeDir, name)) ? realDir(join(themeDir, name)) : null;
+    return {
+      name: m.name,
+      dir: themeDir,
+      srcDir: sub("src"),
+      publicDir: sub("public"),
+      localesDir: m.locales ? resolve(modulesDir, m.locales) : null,
+    };
+  });
 }
 
 /**
@@ -488,9 +676,9 @@ function appRootOf(rootDir) {
  *   `locales`: path to the locale directory, relative to the project root
  *   (default: the app's `locales/` — `../locales` for a `theme/` folder,
  *   `../../locales` for a `themes/<name>/` folder, whichever holds the app).
- *   `modulesDir`: where `fse sync` extracts module frontends (default: the
- *   app's `.fse/modules`, found the same way). Module pages layer below
- *   every theme's.
+ *   `modulesDir`: where `fse sync` writes the modules index (default: the
+ *   app's `.fse/modules`, found the same way). Module sources layer between
+ *   the project and its parent themes.
  *   `inheritPages`: build the ancestors' pages into this theme with its
  *   overrides applied (default true). With `false` the build only contains
  *   the project's own pages and the framework serves everything else from
@@ -503,6 +691,7 @@ function appRootOf(rootDir) {
 export default function fseSsr(options = {}) {
   const { defaultLocale = "en", inheritPages = true } = options;
   let rootDir;
+  let modules = [];
   return {
     name: PKG_NAME,
     hooks: {
@@ -510,15 +699,32 @@ export default function fseSsr(options = {}) {
         rootDir = fileURLToPath(config.root);
         const appRoot = appRootOf(rootDir);
         const locales = options.locales ?? `${appRoot}/locales`;
-        const modulesDir = options.modulesDir ?? `${appRoot}/.fse/modules`;
-        generateTranslationTypes(config.root, locales, defaultLocale, logger);
+        const modulesDir = resolve(rootDir, options.modulesDir ?? `${appRoot}/.fse/modules`);
+        modules = readModules(modulesDir);
+        generateTranslationTypes(
+          config.root,
+          locales,
+          defaultLocale,
+          logger,
+          modules.map((m) => m.localesDir).filter(Boolean),
+        );
         const chain = resolveThemeChain(rootDir, logger);
         if (chain.length > 1) {
           logger.info(`Theme chain: ${chain.map((l) => l.name).join(" -> ")}`);
         }
+        if (modules.length) {
+          logger.info(`Modules: ${modules.map((m) => m.name).join(", ")}`);
+        }
+        const layers = sourceLayers(chain, modules);
         updateConfig({
           vite: {
-            plugins: [themeResolverPlugin(chain), vitePlugin()],
+            plugins: [
+              themeResolverPlugin(chain, layers),
+              slotsPlugin(layers),
+              moduleSourcesPlugin(modules),
+              moduleAssetsPlugin(modules),
+              vitePlugin(),
+            ],
             resolve: {
               // Pin this package's own entries to absolute paths so imports
               // resolve from *anywhere* — parent theme/module sources
@@ -531,28 +737,47 @@ export default function fseSsr(options = {}) {
                 [`${PKG_NAME}/client`]: fileURLToPath(
                   new URL("./dist/client.js", import.meta.url),
                 ),
+                [`${PKG_NAME}/Slot.astro`]: fileURLToPath(
+                  new URL("./Slot.astro", import.meta.url),
+                ),
               },
             },
             // The dev server may serve files of parent themes that live
             // outside the project (e.g. a linked package).
-            server: { fs: { allow: [rootDir, ...chain.map((l) => l.dir)] } },
+            server: {
+              fs: {
+                allow: [rootDir, ...chain.map((l) => l.dir), ...modules.map((m) => m.dir).filter(Boolean)],
+              },
+            },
           },
         });
-        // Page priority: project (file-based routing) > parent > grandparent
-        // > modules.
+        // Page priority: project (file-based routing) > modules > parent >
+        // grandparent.
         const appPagesDir = fileURLToPath(new URL("./pages", config.srcDir));
         const claimed = new Set();
+        for (const module of modules.filter((m) => m.srcDir)) {
+          injectPagesLayer(join(module.srcDir, "pages"), appPagesDir, claimed, injectRoute);
+        }
         if (inheritPages) {
           for (const layer of chain.slice(1)) {
             injectPagesLayer(join(layer.srcDir, "pages"), appPagesDir, claimed, injectRoute);
           }
         }
-        applyModules(modulesDir, config.root, appPagesDir, claimed, injectRoute);
       },
       "astro:build:done": ({ dir, logger }) => {
+        for (const module of modules.filter((m) => m.publicDir)) {
+          copyDir(module.publicDir, join(fileURLToPath(dir), "modules", module.name));
+        }
         const manifest = join(rootDir, "theme.json");
         if (existsSync(manifest)) {
-          copyFileSync(manifest, join(fileURLToPath(dir), "theme.json"));
+          // The built manifest also names the modules built in, so the
+          // framework can refuse to boot with a theme built before a module
+          // was added.
+          const built = JSON.parse(readFileSync(manifest, "utf8"));
+          const withSources = modules.filter((m) => m.srcDir).map((m) => m.name);
+          if (withSources.length) built.modules = withSources;
+          else delete built.modules;
+          writeFileSync(join(fileURLToPath(dir), "theme.json"), `${JSON.stringify(built, null, 2)}\n`);
         } else {
           logger.warn(
             "No theme.json in the project root — the framework can't load this build as a theme.",

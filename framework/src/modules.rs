@@ -157,6 +157,9 @@ pub struct ModuleDef {
     pub depends_on: Vec<&'static str>,
     /// Commands (`./app <name>`).
     pub commands: Vec<Command>,
+    /// Has theme sources (pages, components, slots) that the app's active
+    /// theme must be built with — set by [`crate::modules!`].
+    pub has_theme: bool,
     config: Option<ConfigParser>,
 }
 
@@ -177,6 +180,7 @@ impl ModuleDef {
             permissions: Vec::new(),
             depends_on: Vec::new(),
             commands: Vec::new(),
+            has_theme: false,
             config: None,
         }
     }
@@ -211,6 +215,14 @@ impl ModuleDef {
     #[must_use]
     pub fn app_config(mut self, package: &'static str, config: &'static str) -> Self {
         self.app_config = Some((package, config));
+        self
+    }
+
+    /// Set by [`crate::modules!`]: the module has theme sources.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn has_theme(mut self) -> Self {
+        self.has_theme = true;
         self
     }
 

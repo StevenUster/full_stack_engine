@@ -22,7 +22,15 @@ parent `src/` file applied, and `@parent/...` imports the parent's originals.
 `theme.json` is copied into the build output, which is what the framework
 loads. A parent is looked up first among the theme's sibling folders (the
 other themes of an app's `themes/` folder, read live from disk), then as an
-installed package. See [docs/themes.md](../docs/themes.md).
+installed package. `@theme/...` imports the most specific layer's version
+of a file. `fse-ssr/Slot.astro` renders a slot: every
+`src/slots/<slot>/*.astro` of the theme chain and the app's modules.
+
+The app's modules (`.fse/modules/modules.json`, written by `fse sync`) layer
+between the project and its parents: their pages, components and slots
+build into the project, their `public/` is served at `/modules/<name>/`,
+their locales join the generated `t.*` types and their sources are added to
+Tailwind's `@source`. See [docs/themes.md](../docs/themes.md).
 
 ## Entry points
 

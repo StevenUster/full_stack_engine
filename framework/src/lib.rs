@@ -1143,6 +1143,25 @@ impl FrameworkApp {
         let theme_stack =
             themes::ThemeStack::resolve(std::mem::take(&mut self.themes), active_theme.as_deref())
                 .map_err(|err| format!("Theme setup failed: {err}"))?;
+        // A module's pages and theme parts only exist in a theme built after
+        // it was enabled.
+        if let Some(active) = theme_stack.active() {
+            for module in self.modules.iter().filter(|m| m.has_theme) {
+                let package = module
+                    .app_config
+                    .map_or(module.name, |(package, _)| package);
+                if !active.manifest().modules.iter().any(|m| m == package) {
+                    return Err(format!(
+                        "module `{package}` has theme sources (pages, slots), but the active theme \
+                         `{}` was built without them — rebuild the app's theme in themes/ \
+                         (`bun run build`); an app without its own theme needs one that \
+                         extends `{}` to show module pages",
+                        active.name(),
+                        active.name()
+                    ));
+                }
+            }
+        }
         // Template names never carry a `.html` suffix, so Tera's default
         // suffix-based autoescape detection never matches; both loaders enable
         // escaping for every template (raw HTML uses the `safe` filter).
@@ -2290,6 +2309,7 @@ mod tests {
             parent: None,
             version: None,
             description: None,
+            modules: Vec::new(),
         })
         .with_file("index.html", "hi {{ value }}");
         let tera = testing::load_themes([ok]).unwrap();

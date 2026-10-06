@@ -9,6 +9,10 @@ WORKDIR /app
 # afterwards so only the built dist/ folders reach the next stage.
 COPY locales locales
 COPY themes themes
+# The modules' theme sources: .fse/modules indexes them (`fse sync`), local
+# ones are read from modules/ in place, published ones from the copy there.
+COPY .fse .fse
+COPY modules modules
 RUN set -e; \
     for t in themes/*/; do if [ -f "$t/package.json" ]; then (cd "$t" && bun install --frozen-lockfile); fi; done; \
     for t in themes/*/; do if [ -f "$t/package.json" ]; then (cd "$t" && bun run build); fi; done; \

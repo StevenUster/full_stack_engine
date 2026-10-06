@@ -7,7 +7,11 @@
  * row) the same form renders disabled and without a save button. An
  * existing row also shows its allowed row actions and links to its nested
  * models and link tables; a nested model links back to its parent row.
+ * Below the form, the `record-panels` slot: extra panels from a child theme
+ * or modules (`src/slots/record-panels/*.astro`, which check `meta.table`
+ * to pick the models they extend).
  */
+import Slot from "fse-ssr/Slot.astro";
 import { ssr } from "fse-ssr/ssr";
 import type { SsrValue } from "fse-ssr/ssr";
 import Layout from "../../layouts/Layout.astro";
@@ -155,6 +159,8 @@ const inputClass =
         ))}
       </div>
     )}
+
+    <Slot name="record-panels" />
   </main>
 
   <script>

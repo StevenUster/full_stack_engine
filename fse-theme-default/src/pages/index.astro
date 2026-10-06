@@ -1,8 +1,11 @@
 ---
 /**
- * Default home page: a dashboard linking every model the user may manage.
- * Apps usually replace it (a child theme's own src/pages/index.astro).
+ * Default home page: a dashboard linking every model the user may manage,
+ * then the `dashboard` slot (widgets from a child theme or modules:
+ * `src/slots/dashboard/*.astro`). Apps usually replace it (a child theme's
+ * own src/pages/index.astro).
  */
+import Slot from "fse-ssr/Slot.astro";
 import { ssr } from "fse-ssr/ssr";
 import Card from "../components/Card.astro";
 import Header from "../components/Header.astro";
@@ -37,5 +40,7 @@ const { t, nav, user, lang_prefix } = ssr<ShellContext>();
         ))}
       </div>
     )}
+
+    <Slot name="dashboard" />
   </main>
 </Layout>
