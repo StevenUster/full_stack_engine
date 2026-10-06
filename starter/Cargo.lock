@@ -629,6 +629,7 @@ version = "0.1.0"
 dependencies = [
  "actix-web",
  "fse-orm",
+ "fse-theme-default",
  "full_stack_engine",
  "serde",
  "sqlx",

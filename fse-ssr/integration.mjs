@@ -774,7 +774,7 @@ export default function fseSsr(options = {}) {
           // framework can refuse to boot with a theme built before a module
           // was added.
           const built = JSON.parse(readFileSync(manifest, "utf8"));
-          const withSources = modules.filter((m) => m.srcDir).map((m) => m.name);
+          const withSources = modules.filter((m) => m.dir).map((m) => m.name);
           if (withSources.length) built.modules = withSources;
           else delete built.modules;
           writeFileSync(join(fileURLToPath(dir), "theme.json"), `${JSON.stringify(built, null, 2)}\n`);

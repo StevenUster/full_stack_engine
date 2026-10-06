@@ -18,6 +18,7 @@ USAGE:
     fse routes
     fse sync
     fse module add <crate[@version] | git-url | folder> [--tag|--branch|--rev <ref>] [--package <crate>]
+    fse module new <name>
     fse module remove <name>
     fse module list
 
@@ -85,7 +86,7 @@ fn module_command(root: &std::path::Path, args: &[String]) -> Result<()> {
         eprintln!(
             "usage: fse module add <crate[@version] | git-url | folder> \
              [--tag|--branch|--rev <ref>] [--package <crate>]\n       \
-             fse module remove <name>\n       fse module list"
+             fse module new <name>\n       fse module remove <name>\n       fse module list"
         );
         std::process::exit(2);
     };
@@ -114,6 +115,17 @@ fn module_command(root: &std::path::Path, args: &[String]) -> Result<()> {
                 },
             ))?;
             println!("\nNext: `fse migrate` to create them, then `cargo run`.");
+        }
+        Some("new") => {
+            let Some(name) = target else { usage() };
+            let added = modules::scaffold(root, name)?;
+            modules::sync(root, &config::load(root)?)?;
+            println!(
+                "created and enabled module `{}` in {}\n\nNext: add #[model] structs to its \
+                 src/models/, then `fse migrate`.",
+                added.name,
+                added.dir.display()
+            );
         }
         Some("remove") => {
             let Some(name) = target else { usage() };

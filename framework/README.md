@@ -94,6 +94,23 @@ with one message listing every problem; `cargo test` catches them first.
 - Tests run the production stack (`testing::TestApp`), so what a test sees
   is what a user gets.
 
+## Modules
+
+Optional features ship as crates — from crates.io, a private git repository
+or a folder in the app — written exactly like app code:
+
+```
+fse module add git@github.com:me/crm.git --tag v1   # or a crate, or modules/crm
+fse migrate
+```
+
+A module brings models, routes, pages, slot contributions, translations,
+config, commands and jobs; it can reference other modules' tables (and
+query them with the same macros), react to their events, and show up on
+their record pages. Nothing in the app's Rust changes:
+`.modules(full_stack_engine::modules!())` reads `fse.toml`. See
+[modules](https://github.com/StevenUster/full_stack_engine/blob/main/docs/modules.md).
+
 ## Batteries
 
 Auth module (login, registration, email verification, password reset,
@@ -113,7 +130,7 @@ OTLP/Sentry · WordPress-style parent/child themes (Astro compiled to Tera by
 | path | what |
 |---|---|
 | `framework/` | the `full_stack_engine` crate (+ `macros/`: `#[model]`) |
-| `fse-orm/` | the ORM: schema parser, query macros, runtime, the `fse` CLI (`new`, `migrate`, `prepare`, `routes`, `sync`) |
+| `fse-orm/` | the ORM: schema parser, query macros, runtime, the `fse` CLI (`new`, `migrate`, `prepare`, `routes`, `sync`, `module`) |
 | `fse-ssr/` | Astro integration compiling pages to Tera |
 | `fse-theme-default/` | the default theme (npm package + crate embedding its build) |
 | `starter/` | the reference app and the canonical `AGENTS.md` |

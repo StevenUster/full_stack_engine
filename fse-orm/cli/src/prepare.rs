@@ -33,48 +33,17 @@ use crate::config::{self, OrmConfig};
 pub fn run(root: &Path, cfg: &OrmConfig, database_url: Option<&str>) -> Result<()> {
     let url = config::resolve_database_url(root, cfg, database_url)?;
 
-    let cache_dir = root.join(".sqlx");
-    fs::create_dir_all(&cache_dir)
-        .wrap_err_with(|| format!("cannot create {}", cache_dir.display()))?;
-
-    // Only delete our own query-*.json files, never touch anything else a
-    // user may have placed in .sqlx.
-    for file in query_files(&cache_dir)? {
-        fs::remove_file(&file).wrap_err_with(|| format!("cannot remove {}", file.display()))?;
-    }
-
-    touch_rs_files(&root.join("src"))?;
-    touch_rs_files(&root.join("tests"))?;
     // Local modules compile as part of the app, so their queries land in
     // the app's cache too — where sqlx looks for a workspace member's.
-    for module in crate::modules::discover(root, cfg)? {
-        if module.local {
-            touch_rs_files(&module.dir.join("src"))?;
-        }
-    }
-
-    let cache_dir_abs = cache_dir
-        .canonicalize()
-        .wrap_err_with(|| format!("cannot resolve {}", cache_dir.display()))?;
+    let local_modules: Vec<_> = crate::modules::discover(root, cfg)?
+        .into_iter()
+        .filter(|m| m.local)
+        .collect();
+    let mut touch: Vec<PathBuf> = vec![root.join("src"), root.join("tests")];
+    touch.extend(local_modules.iter().map(|m| m.dir.join("src")));
 
     println!("refreshing query cache ...");
-    let status = Command::new("cargo")
-        .arg("check")
-        .arg("--tests")
-        .current_dir(root)
-        .env("DATABASE_URL", &url)
-        .env("SQLX_OFFLINE", "false")
-        .env("SQLX_OFFLINE_DIR", &cache_dir_abs)
-        .status()
-        .wrap_err("failed to run `cargo check`")?;
-
-    if !status.success() {
-        bail!(
-            "`cargo check` failed while refreshing the query cache — fix the build error and rerun"
-        );
-    }
-
-    let count = query_files(&cache_dir)?.len();
+    let count = capture(root, &url, &root.join(".sqlx"), None, &touch)?;
     if count == 0 {
         println!(
             "warning: no queries found — nothing written to .sqlx (no find!/insert!/update!/query! call sites?)"
@@ -85,7 +54,70 @@ pub fn run(root: &Path, cfg: &OrmConfig, database_url: Option<&str>) -> Result<(
             "wrote {count} {plural} to .sqlx — commit this directory so Docker builds work without a live database."
         );
     }
+
+    // A module also keeps its own: compiled as a git or crates.io dependency
+    // of another app, sqlx only looks inside the module.
+    for module in &local_modules {
+        let dir = module.dir.join(".sqlx");
+        let count = capture(
+            root,
+            &url,
+            &dir,
+            Some(&module.name),
+            &[module.dir.join("src"), module.dir.join("tests")],
+        )?;
+        if count > 0 {
+            println!(
+                "module {}: {count} queries in {}",
+                module.name,
+                dir.display()
+            );
+        }
+    }
     Ok(())
+}
+
+/// One `cargo check` (of the whole app, or of `package`) that writes every
+/// query it compiles into `cache_dir`, replacing the query files there.
+fn capture(
+    root: &Path,
+    url: &str,
+    cache_dir: &Path,
+    package: Option<&str>,
+    touch: &[PathBuf],
+) -> Result<usize> {
+    fs::create_dir_all(cache_dir)
+        .wrap_err_with(|| format!("cannot create {}", cache_dir.display()))?;
+    // Only delete our own query-*.json files, never touch anything else a
+    // user may have placed in .sqlx.
+    for file in query_files(cache_dir)? {
+        fs::remove_file(&file).wrap_err_with(|| format!("cannot remove {}", file.display()))?;
+    }
+    for dir in touch {
+        touch_rs_files(dir)?;
+    }
+    let cache_dir_abs = cache_dir
+        .canonicalize()
+        .wrap_err_with(|| format!("cannot resolve {}", cache_dir.display()))?;
+
+    let mut command = Command::new("cargo");
+    command.arg("check").arg("--tests");
+    if let Some(package) = package {
+        command.args(["-p", package]);
+    }
+    let status = command
+        .current_dir(root)
+        .env("DATABASE_URL", url)
+        .env("SQLX_OFFLINE", "false")
+        .env("SQLX_OFFLINE_DIR", &cache_dir_abs)
+        .status()
+        .wrap_err("failed to run `cargo check`")?;
+    if !status.success() {
+        bail!(
+            "`cargo check` failed while refreshing the query cache — fix the build error and rerun"
+        );
+    }
+    Ok(query_files(cache_dir)?.len())
 }
 
 fn query_files(dir: &Path) -> Result<Vec<PathBuf>> {

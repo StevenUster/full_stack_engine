@@ -14,3 +14,7 @@ actix-web = "4"
 serde = { version = "1", features = ["derive"] }
 fse-orm = { version = "0.4.0", path = "../../../fse-orm/runtime" }
 sqlx = { version = "0.8", default-features = false }
+
+[dev-dependencies]
+# Its own tests render with the default theme (see tests/contacts.rs).
+fse-theme-default = { version = "0.4.0", path = "../../../fse-theme-default" }

@@ -258,7 +258,24 @@ Original plan:
 - Nav grouped by module (`[modules.<name>] nav_group`, default the module's
   title); permission wildcards (`"crm.*"`) in `define_roles!`.
 
-### 6. Authoring, example, release
+### 6. Authoring, example, release — DONE except publishing (2026-10-07)
+
+Delivered: `fse module new <name>` (scaffold in `modules/`, the app's own
+dependency specs, then enabled); `fse prepare` also gives every local
+module its own `.sqlx/` with just its queries — a module pushed to its own
+git repository compiles offline as another app's dependency;
+`TestApp::with_tables(app, &[external.json, schema.json])` for a module's
+own tests (the contacts module has one); `docs/modules.md` (reference),
+`starter/AGENTS.md` §12 (guide, copied to the `fse new` template), README
+section. Verified end to end on a fresh `fse new` app: `fse module new
+crm`, a model referencing the app's `User`, `fse migrate`, `cargo test`.
+
+Open for the release: version bumps (framework 12.0.0, macros 0.4.0,
+fse-orm crates, fse-cli, fse-ssr 0.3.0, fse-theme-default 0.5.0 with
+`fse-ssr >=0.3.0`), `FRAMEWORK_VERSION`/`THEME_VERSION` in
+`fse-orm/cli/src/new.rs`, publishing (crates.io + npm), RFJ.
+
+Original plan:
 - `fse new --module <name>` scaffolds the layout above with an AGENTS.md
   section; `TestApp::for_module(def)` creates the users contract table +
   module schema in memory.

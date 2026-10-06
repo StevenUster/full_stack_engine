@@ -496,6 +496,129 @@ pub fn remove(root: &Path, cfg: &OrmConfig, name: &str) -> Result<Removed> {
     })
 }
 
+/// `fse module new <name>`: scaffolds `modules/<name>` — a module crate
+/// laid out like an app's `src/` — then enables it like `fse module add`.
+/// Its dependencies copy the app's own specs for the framework crates, so a
+/// path-dependency setup stays one.
+pub fn scaffold(root: &Path, name: &str) -> Result<Added> {
+    let valid = name.chars().next().is_some_and(|c| c.is_ascii_lowercase())
+        && name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_');
+    if !valid {
+        bail!(
+            "module name `{name}`: use lowercase letters, digits, `-` and `_`, starting with a letter"
+        );
+    }
+    let rel = PathBuf::from("modules").join(name);
+    let dir = root.join(&rel);
+    if dir.exists() {
+        bail!("{} already exists", dir.display());
+    }
+
+    let app = read_cargo_toml(root)?;
+    let mut deps = String::new();
+    for krate in ["full_stack_engine", "actix-web", "serde", "fse-orm", "sqlx"] {
+        let Some(spec) = app.get("dependencies").and_then(|d| d.get(krate)) else {
+            continue;
+        };
+        let mut spec = spec.clone();
+        // `path = "../framework"` is relative to the app; the module sits two
+        // folders deeper.
+        if let Some(table) = spec.as_table_like_mut()
+            && let Some(path) = table.get("path").and_then(Item::as_str)
+            && Path::new(path).is_relative()
+        {
+            table.insert("path", value(format!("../../{path}")));
+        }
+        // Optional features (otel, sentry, pdf) stay the app's choice.
+        if krate == "full_stack_engine"
+            && let Some(table) = spec.as_table_like_mut()
+        {
+            table.remove("features");
+        }
+        let line = match spec.as_value() {
+            Some(v) => v.to_string(),
+            None => spec.to_string(),
+        };
+        deps.push_str(&format!("{krate} = {}\n", line.trim()));
+    }
+    let title: String = name
+        .split(['-', '_'])
+        .map(|w| {
+            let mut chars = w.chars();
+            chars
+                .next()
+                .map(|c| c.to_uppercase().chain(chars).collect::<String>())
+                .unwrap_or_default()
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    let ident = name.replace('-', "_");
+
+    let files: [(&str, String); 7] = [
+        (
+            "Cargo.toml",
+            format!(
+                "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n\
+                 [dependencies]\n{deps}"
+            ),
+        ),
+        (
+            "fse.toml",
+            "# Marks this crate as an fse module (`fse module add`).\n[module]\n\
+             # Modules that must be enabled first, by crate name.\ndepends = []\n\n\
+             [orm]\ntables_dir = \"src/models\"\n"
+                .to_string(),
+        ),
+        (
+            "src/lib.rs",
+            format!(
+                "//! The {title} module — written like an app's `src/`: `#[model]` structs in\n\
+                 //! `models/`, routes in `services/`, pages and slot contributions in\n\
+                 //! `theme/src/`, translations in `locales/`. See the app's AGENTS.md.\n\n\
+                 use crate::include_dir::{{Dir, include_dir}};\n\
+                 pub use full_stack_engine::prelude::*;\n\n\
+                 pub mod models;\npub mod services;\n\n\
+                 static LOCALES: Dir<'_> = include_dir!(\"$CARGO_MANIFEST_DIR/locales\");\n\n\
+                 /// What `{ident}` adds to an app beyond its models.\n\
+                 pub fn module() -> ModuleDef {{\n    \
+                 ModuleDef::new(\"{ident}\")\n        .locales(&LOCALES)\n        \
+                 .routes(services::configure)\n}}\n"
+            ),
+        ),
+        (
+            "src/models/mod.rs",
+            "//! One `#[model]` struct per file. Prefix table names with the module's\n\
+             //! name (`#[orm(table = \"crm_contacts\")]`) so modules never collide.\n"
+                .to_string(),
+        ),
+        (
+            "src/services/mod.rs",
+            "//! Hand-written routes. Take `CurrentUser` for the signed-in user and\n\
+             //! check permissions by name — a module can't name the app's roles.\n\n\
+             use crate::web;\n\npub fn configure(_cfg: &mut web::ServiceConfig) {}\n"
+                .to_string(),
+        ),
+        (
+            "locales/en.json",
+            format!(
+                "{{\n  \"modules\": {{\n    \"{name}\": {{\n      \"title\": \"{title}\"\n    }}\n  }}\n}}\n"
+            ),
+        ),
+        (".gitignore", "/target\n".to_string()),
+    ];
+    for (file, contents) in files {
+        let path = dir.join(file);
+        fs::create_dir_all(path.parent().expect("has a parent"))
+            .wrap_err_with(|| path.display().to_string())?;
+        fs::write(&path, contents).wrap_err_with(|| format!("cannot write {}", path.display()))?;
+    }
+    add(root, &Source::Path(rel), None).inspect_err(|_| {
+        let _ = fs::remove_dir_all(&dir);
+    })
+}
+
 /// `fse module list`.
 pub fn list(root: &Path, cfg: &OrmConfig) -> Result<()> {
     let modules = discover(root, cfg)?;

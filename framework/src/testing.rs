@@ -237,7 +237,51 @@ impl TestApp {
     ///
     /// Model setup ([`crate::models::check`]), theme/template, migration
     /// and startup-hook failures.
-    pub async fn try_new(mut app: crate::FrameworkApp) -> Result<Self, String> {
+    pub async fn try_new(app: crate::FrameworkApp) -> Result<Self, String> {
+        Self::build(app, &[]).await
+    }
+
+    /// The app on a database created from schema snapshots instead of
+    /// migrations — how a module tests itself, having none: pass its
+    /// `.fse/schema.json` (its own tables) and `.fse/external.json` (the
+    /// app's `users`, the tables of modules it depends on), both written
+    /// by the app's `fse migrate`.
+    ///
+    /// ```ignore
+    /// let app = TestApp::with_tables(
+    ///     FrameworkApp::new()
+    ///         .theme(Theme::embedded(&fse_theme_default::DIST))
+    ///         .module(contacts::module())
+    ///         .models::<TestRole>(),
+    ///     &[include_str!("../.fse/external.json"), include_str!("../.fse/schema.json")],
+    /// )
+    /// .await;
+    /// ```
+    ///
+    /// # Panics
+    ///
+    /// Like [`TestApp::new`], and when a snapshot doesn't parse.
+    pub async fn with_tables(app: crate::FrameworkApp, snapshots: &[&str]) -> Self {
+        let mut tables = Vec::new();
+        for raw in snapshots {
+            if let Ok(schema) = fse_schema::snapshot::schema_from_json(raw) {
+                tables.extend(schema.tables);
+            } else {
+                let external = fse_schema::external::from_json(raw).unwrap_or_else(|e| {
+                    panic!("TestApp::with_tables: neither a schema snapshot nor {e}")
+                });
+                tables.extend(external.into_iter().map(|e| e.table));
+            }
+        }
+        Self::build(app, &tables)
+            .await
+            .unwrap_or_else(|err| panic!("TestApp: {err}"))
+    }
+
+    async fn build(
+        mut app: crate::FrameworkApp,
+        tables: &[fse_schema::TableDef],
+    ) -> Result<Self, String> {
         crate::models::check()?;
         // One connection: every `sqlite::memory:` connection is its own
         // database.
@@ -251,6 +295,13 @@ impl TestApp {
             )
             .await
             .map_err(|e| e.to_string())?;
+        // SQLite checks foreign keys on writes, not on CREATE: any order works.
+        for table in tables {
+            sqlx::query(&fse_schema::sql::create_table_sql(table))
+                .execute(&db)
+                .await
+                .map_err(|e| format!("table {}: {e}", table.name))?;
+        }
         if let Some(migrator) = app.migrator.take() {
             migrator
                 .run(&db)
