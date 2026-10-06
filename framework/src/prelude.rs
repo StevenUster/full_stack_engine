@@ -33,6 +33,8 @@ pub use full_stack_engine_macros::model;
 pub use crate::models::{
     ActionCx, Cond, CurrentUser, Db, FieldError, FormData, FormErrors, ModelHooks, SaveCx,
 };
+// What a module crate's `pub fn module()` returns, and what its commands get.
+pub use crate::modules::{CommandCtx, ModuleDef};
 
 // The fse ORM: the `#[model]` / `#[derive(Table)]` structs in `src/models/`
 // define the schema

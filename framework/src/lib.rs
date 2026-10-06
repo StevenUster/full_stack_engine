@@ -14,7 +14,7 @@ use sqlx::sqlite::SqlitePool;
 use std::{env, fs};
 use tera::{Context, Tera};
 use tokio_cron_scheduler::JobScheduler;
-use tracing::{debug, error, info};
+use tracing::{debug, error, info, warn};
 use tracing_actix_web::{RequestId, TracingLogger};
 
 pub mod auth;
@@ -89,6 +89,13 @@ impl PageContexts {
                     as futures::future::LocalBoxFuture<'static, error::AppResult<serde_json::Value>>
             });
         self.0.entry(template).or_default().push(boxed);
+    }
+
+    /// Appends `other`'s providers after this one's.
+    pub(crate) fn append(&mut self, other: PageContexts) {
+        for (template, providers) in other.0 {
+            self.0.entry(template).or_default().extend(providers);
+        }
     }
 
     /// The providers registered for `template`, in registration order.
@@ -476,6 +483,11 @@ pub struct FrameworkApp {
     api_docs: Option<std::sync::Arc<models::openapi::ApiDocs>>,
     cors: Option<config::CorsConfig>,
     page_contexts: PageContexts,
+    user_reader: Option<auth::ReadUserFn>,
+    /// Whether any non-admin role has a permission (from the role type of
+    /// [`FrameworkApp::models`]), for the boot check of module permissions.
+    role_grants: Option<fn(&str) -> bool>,
+    commands: Vec<modules::Command>,
 }
 
 impl Default for FrameworkApp {
@@ -506,6 +518,9 @@ impl FrameworkApp {
             api_docs: None,
             cors: None,
             page_contexts: PageContexts::default(),
+            user_reader: None,
+            role_grants: None,
+            commands: Vec::new(),
         }
     }
 
@@ -712,7 +727,47 @@ impl FrameworkApp {
     pub fn models<R: structs::Role>(mut self) -> Self {
         self.model_routes = Some(std::sync::Arc::new(models::mount_all::<R>));
         self.nav_injector = Some(std::sync::Arc::new(Box::new(models::inject_nav::<R>)));
+        self.user_reader = Some(auth::read_current_user::<R>);
+        self.role_grants = Some(|permission| {
+            R::all()
+                .iter()
+                .any(|role| !role.is_admin() && role.has_permission(permission))
+        });
         self
+    }
+
+    /// A command, run as `./app <name> [args...]` (`cargo run -- <name>`)
+    /// instead of serving — see [`modules::Command`]. Shadows a module's
+    /// command of the same name.
+    ///
+    /// ```ignore
+    /// .command("cleanup", "Delete expired drafts", |ctx| Box::pin(cleanup(ctx)))
+    /// ```
+    #[must_use]
+    pub fn command(
+        mut self,
+        name: &'static str,
+        about: &'static str,
+        run: modules::CommandFn,
+    ) -> Self {
+        self.commands.push(modules::Command { name, about, run });
+        self
+    }
+
+    /// Every command: the app's, then each module's (an app command shadows
+    /// a module's of the same name; the first module wins between modules).
+    pub(crate) fn all_commands(&self) -> Vec<modules::Command> {
+        let mut all: Vec<modules::Command> = Vec::new();
+        for command in self
+            .commands
+            .iter()
+            .chain(self.modules.iter().flat_map(|m| &m.commands))
+        {
+            if !all.iter().any(|c| c.name == command.name) {
+                all.push(*command);
+            }
+        }
+        all
     }
 
     /// Path prefixes exempt from the site-wide rate limiter (see
@@ -884,6 +939,29 @@ impl FrameworkApp {
             return Ok(());
         }
 
+        // `help` lists the commands; `<command> [args...]` runs one after the
+        // usual boot (migrations, startup hooks) instead of serving.
+        let args: Vec<String> = env::args().skip(1).collect();
+        let commands = self.all_commands();
+        if matches!(
+            args.first().map(String::as_str),
+            Some("help" | "--help" | "-h")
+        ) {
+            print_commands(&commands);
+            return Ok(());
+        }
+        let command = match args.first().filter(|a| !a.starts_with('-')) {
+            None => None,
+            Some(name) => {
+                let Some(command) = commands.iter().find(|c| c.name == name).copied() else {
+                    eprintln!("unknown command `{name}`\n");
+                    print_commands(&commands);
+                    std::process::exit(2);
+                };
+                Some(command)
+            }
+        };
+
         let env = config::parse_env(env::var("ENV").ok().as_deref());
 
         // The builder's identity is a *default*: `SERVICE_NAME`/`SERVICE_VERSION`
@@ -934,6 +1012,16 @@ impl FrameworkApp {
 
         self.run_startup_hooks(&db_pool).await;
 
+        if let Some(command) = command {
+            let stack = self
+                .into_stack(cfg, db_pool, TemplateMode::Lenient)
+                .unwrap_or_else(|err| panic!("{err}"));
+            let ctx = stack.command_ctx(args[1..].to_vec());
+            return (command.run)(ctx)
+                .await
+                .map_err(|e| std::io::Error::other(format!("{}: {e}", command.name)));
+        }
+
         let module_crons: Vec<modules::ModuleCronFn> =
             self.modules.iter().filter_map(|m| m.cronjobs).collect();
         start_cron_scheduler(self.cronjobs_fn.take(), module_crons, &cfg.database_url).await;
@@ -979,6 +1067,69 @@ impl FrameworkApp {
         }
     }
 
+    /// What modules declare and can't do without: their dependencies and a
+    /// valid configuration (returned, ready to install); permissions no
+    /// role grants are logged.
+    fn check_modules(&self) -> Result<Vec<modules::ParsedConfig>, String> {
+        for module in &self.modules {
+            for dep in &module.depends_on {
+                let enabled = self.modules.iter().any(|m| {
+                    m.name == *dep || m.app_config.is_some_and(|(package, _)| package == *dep)
+                });
+                if !enabled {
+                    return Err(format!(
+                        "module `{}` needs module `{dep}` — enable it with `fse module add {dep}`",
+                        module.name
+                    ));
+                }
+            }
+        }
+        let config_installs: Vec<modules::ParsedConfig> = self
+            .modules
+            .iter()
+            .map(modules::ModuleDef::resolve_config)
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter()
+            .flatten()
+            .collect();
+        if let Some(grants) = self.role_grants {
+            for module in &self.modules {
+                for permission in module.permissions.iter().filter(|p| !grants(p)) {
+                    warn!(
+                        "module `{}` checks the permission `{permission}`, but no role except \
+                     the admin has it — grant it in define_roles!",
+                        module.name
+                    );
+                }
+            }
+        }
+        Ok(config_installs)
+    }
+
+    /// The app's API document with the modules' hand-written paths merged
+    /// in below its own.
+    fn merged_api_docs(&self) -> Option<std::sync::Arc<models::openapi::ApiDocs>> {
+        self.api_docs.clone().map(|docs| {
+            let module_paths: Vec<&serde_json::Value> = self
+                .modules
+                .iter()
+                .filter_map(|m| m.api_paths.as_ref())
+                .collect();
+            if module_paths.is_empty() {
+                return docs;
+            }
+            let mut paths = serde_json::Map::new();
+            for object in module_paths.into_iter().chain([&docs.paths]) {
+                if let Some(object) = object.as_object() {
+                    paths.extend(object.clone());
+                }
+            }
+            let mut docs = (*docs).clone();
+            docs.paths = serde_json::Value::Object(paths);
+            std::sync::Arc::new(docs)
+        })
+    }
+
     /// Everything a worker's [`App`] is built from — shared by
     /// [`FrameworkApp::run`] and [`testing::TestApp`], so tests run the exact
     /// production stack (middleware order, route order, error pages, CSP).
@@ -1012,18 +1163,40 @@ impl FrameworkApp {
             }
         };
 
-        // Framework-provided context (nav/user) first, the app's injector
-        // second — the app can override either.
-        let context_injector: Option<std::sync::Arc<ContextInjectorFn>> =
-            match (self.nav_injector.clone(), self.context_injector.clone()) {
-                (Some(nav), Some(app)) => Some(std::sync::Arc::new(Box::new(
-                    move |req: &actix_web::HttpRequest, value: &mut serde_json::Value| {
-                        nav(req, value);
-                        app(req, value);
-                    },
-                ))),
-                (nav, app) => nav.or(app),
-            };
+        let config_installs = self.check_modules()?;
+
+        // Framework-provided context (nav/user) first, then the modules',
+        // the app's injector last — the app can override any of them.
+        let injectors: Vec<std::sync::Arc<ContextInjectorFn>> = self
+            .nav_injector
+            .clone()
+            .into_iter()
+            .chain(
+                self.modules
+                    .iter()
+                    .filter_map(|m| m.context_injector.clone()),
+            )
+            .chain(self.context_injector.clone())
+            .collect();
+        let context_injector: Option<std::sync::Arc<ContextInjectorFn>> = match injectors.len() {
+            0 | 1 => injectors.into_iter().next(),
+            _ => Some(std::sync::Arc::new(Box::new(
+                move |req: &actix_web::HttpRequest, value: &mut serde_json::Value| {
+                    for injector in &injectors {
+                        injector(req, value);
+                    }
+                },
+            ))),
+        };
+
+        // Page contexts: modules' first, the app's last, so its keys win.
+        let mut page_contexts = PageContexts::default();
+        for module in &mut self.modules {
+            page_contexts.append(std::mem::take(&mut module.page_contexts));
+        }
+        page_contexts.append(std::mem::take(&mut self.page_contexts));
+
+        let api_docs = self.merged_api_docs();
 
         let module_locale_dirs: Vec<&Dir> = self.modules.iter().filter_map(|m| m.locales).collect();
         let locales = i18n::resolve_locales(
@@ -1036,8 +1209,17 @@ impl FrameworkApp {
         // the token buckets), so the site-wide per-IP limit is enforced for the
         // whole process rather than per worker thread. Configured exempt
         // prefixes (e.g. a public `/api`) skip the limiter entirely.
-        let rate_limit =
-            rate_limiter::global_rate_limiter(&self.rate_limit_exempt_prefixes, cfg.rate_limit);
+        let exempt: Vec<String> = self
+            .rate_limit_exempt_prefixes
+            .iter()
+            .chain(
+                self.modules
+                    .iter()
+                    .flat_map(|m| &m.rate_limit_exempt_prefixes),
+            )
+            .cloned()
+            .collect();
+        let rate_limit = rate_limiter::global_rate_limiter(&exempt, cfg.rate_limit);
 
         Ok(AppStack {
             tera,
@@ -1049,11 +1231,13 @@ impl FrameworkApp {
             locale_selector: self.locale_selector.clone(),
             themes: std::sync::Arc::new(theme_stack),
             configure_fn: self.configure_fn.map(std::sync::Arc::new),
-            api_docs: self.api_docs.clone(),
+            api_docs,
             module_routes: self.modules.iter().filter_map(|m| m.routes).collect(),
             model_routes: self.model_routes.clone(),
             rate_limit,
-            page_contexts: web::Data::new(self.page_contexts.clone()),
+            page_contexts: web::Data::new(page_contexts),
+            user_reader: auth::UserReader(self.user_reader),
+            config_installs,
             cfg,
         })
     }
@@ -1084,9 +1268,38 @@ pub(crate) struct AppStack {
     model_routes: Option<ModelRoutesFn>,
     rate_limit: rate_limiter::RateLimit<rate_limiter::ProxyIpExceptPaths>,
     page_contexts: web::Data<PageContexts>,
+    user_reader: auth::UserReader,
+    config_installs: Vec<modules::ParsedConfig>,
 }
 
 impl AppStack {
+    /// What a command gets.
+    pub(crate) fn command_ctx(&self, args: Vec<String>) -> modules::CommandCtx {
+        modules::CommandCtx {
+            data: web::Data::new(self.app_data()),
+            args,
+            configs: self.config_installs.clone(),
+        }
+    }
+
+    /// What handlers (and commands) get as `web::Data<AppData>`.
+    pub(crate) fn app_data(&self) -> AppData {
+        AppData {
+            tera: self.tera.clone(),
+            db: self.db.clone(),
+            env: self.cfg.env,
+            domain: self.cfg.domain.clone(),
+            protocol: self.cfg.protocol.clone(),
+            smtp_from: self.cfg.mail_from().to_string(),
+            email_verification_enabled: self.cfg.email_verification_enabled,
+            config: self.cfg.clone(),
+            context_injector: self.context_injector.clone(),
+            locales: self.locales.clone(),
+            locale_selector: self.locale_selector.clone(),
+            themes: self.themes.clone(),
+        }
+    }
+
     /// One worker's application: the full middleware stack and every route,
     /// in production order.
     #[allow(clippy::too_many_lines)]
@@ -1103,10 +1316,6 @@ impl AppStack {
     > {
         let env = self.env;
         let cfg = self.cfg.clone();
-        let tera = self.tera.clone();
-        let db_pool = self.db.clone();
-        let context_injector = self.context_injector.clone();
-        let locales = self.locales.clone();
         let locale_selector = self.locale_selector.clone();
         let theme_stack = self.themes.clone();
         let configure_fn = self.configure_fn.clone();
@@ -1116,22 +1325,11 @@ impl AppStack {
         let global_rate_config = self.rate_limit.clone();
         let request_selector = locale_selector.clone();
         let request_known_langs = self.known_langs.clone();
+        let config_installs = self.config_installs.clone();
         let mut app = App::new()
             .app_data(self.page_contexts.clone())
-            .app_data(web::Data::new(AppData {
-                tera: tera.clone(),
-                db: db_pool.clone(),
-                env: cfg.env,
-                domain: cfg.domain.clone(),
-                protocol: cfg.protocol.clone(),
-                smtp_from: cfg.mail_from().to_string(),
-                email_verification_enabled: cfg.email_verification_enabled,
-                config: cfg.clone(),
-                context_injector: context_injector.clone(),
-                locales: locales.clone(),
-                locale_selector: locale_selector.clone(),
-                themes: theme_stack.clone(),
-            }))
+            .app_data(self.user_reader)
+            .app_data(web::Data::new(self.app_data()))
             // Resolve the request language (and in Path mode strip a
             // /{lang} prefix) before any routing happens.
             .wrap_fn(move |mut req, srv| {
@@ -1206,6 +1404,11 @@ impl AppStack {
         // registration order — but these come first precisely so a
         // deployment always has something to probe.
         app = app.configure(health_routes);
+
+        // Modules' configuration (`web::Data<TheirConfig>`).
+        for config in config_installs {
+            app = app.configure(move |cfg| (config.install)(cfg));
+        }
 
         if let Some(ref configure_fn) = configure_fn {
             let cf = configure_fn.clone();
@@ -1405,6 +1608,19 @@ async fn start_cron_scheduler(
 }
 
 /// The value following `flag` on the command line, e.g.
+/// `./app help`: every command with its one-line description.
+fn print_commands(commands: &[modules::Command]) {
+    println!("Usage: run without arguments to serve, or with a command:\n");
+    let width = commands.iter().map(|c| c.name.len()).max().unwrap_or(0);
+    for command in commands {
+        println!("    {:width$}  {}", command.name, command.about);
+    }
+    if commands.is_empty() {
+        println!("    (this app has no commands)");
+    }
+    println!("\nFlags: --routes, --hash-password <password>");
+}
+
 /// `--hash-password hunter2`.
 fn flag_value(flag: &str) -> Option<String> {
     let mut args = env::args().skip(1);

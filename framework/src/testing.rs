@@ -197,6 +197,7 @@ pub fn app_data(
 /// ```
 pub struct TestApp {
     stack: crate::AppStack,
+    commands: Vec<crate::modules::Command>,
     /// The test database, for seeding rows and checking what a request
     /// wrote.
     pub db: sqlx::SqlitePool,
@@ -257,9 +258,32 @@ impl TestApp {
                 .map_err(|e| format!("migrations: {e}"))?;
         }
         app.run_startup_hooks(&db).await;
+        let commands = app.all_commands();
         let cfg = std::sync::Arc::new(config(TEST_SECRET));
         let stack = app.into_stack(cfg, db.clone(), crate::TemplateMode::Strict)?;
-        Ok(Self { stack, db })
+        Ok(Self {
+            stack,
+            commands,
+            db,
+        })
+    }
+
+    /// Runs a command of the app or one of its modules (`./app <name>
+    /// <args>`) against the test database.
+    ///
+    /// # Errors
+    ///
+    /// An unknown command, or the command's own error.
+    pub async fn run_command(&self, name: &str, args: &[&str]) -> Result<(), String> {
+        let command = self
+            .commands
+            .iter()
+            .find(|c| c.name == name)
+            .ok_or_else(|| format!("no command `{name}`"))?;
+        let ctx = self
+            .stack
+            .command_ctx(args.iter().map(ToString::to_string).collect());
+        (command.run)(ctx).await.map_err(|e| e.to_string())
     }
 
     /// A user with `role`, created (or updated) in the `users` table, with

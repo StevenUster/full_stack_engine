@@ -141,7 +141,30 @@ Original plan:
 - `cargo sqlx prepare --workspace` for local modules; published modules ship
   `.sqlx/`.
 
-### 3. `ModuleDef` parity + commands
+### 3. `ModuleDef` parity + commands — DONE (2026-10-06)
+
+Delivered: `CurrentUser` is an extractor (and `Option<CurrentUser>`), so
+module handlers check permissions without the app's role type
+(`.models::<R>()` registers a type-erased token reader; the session
+revocation check is shared with `AuthUser`). `ModuleDef` (now
+`#[non_exhaustive]`, exported in the prelude) gained `.config::<T>()`
+(`[modules.<pkg>]` → `web::Data<T>` in handlers, `ctx.config::<T>()` in
+commands; bad values and a table for a module without config stop the
+boot), `.page_context`, `.context_injector` (order: nav → modules → app),
+`.rate_limit_exempt_prefixes`, `.api_paths` (merged under the app's),
+`.permissions` (boot warning when only the admin has one), `.depends_on`
+(boot error), `.command`. Commands for apps too (`FrameworkApp::command`;
+the app's shadows a module's): `./app help`, `./app <name> args`, unknown
+→ exit 2; `TestApp::run_command`. Tests:
+`framework/tests/module_contributions_http.rs`; the contacts module has a
+CSV export route, an `import-contacts` command and `csv_delimiter` config.
+- **Dropped:** the `.extend(fn(FrameworkApp) -> FrameworkApp)` hatch — most
+  builder slots hold one value (`configure`, `global_context_injector`,
+  `cors`, …), so a module calling them would silently clobber the app.
+- Not done: config for cronjobs/startup hooks (their fn signatures carry
+  only the pool); `--hash-password`/`test_email` stay as they are.
+
+Original plan:
 - New: `.page_context`, `.context_injector`, `.rate_limit_exempt_prefixes`,
   `.api_paths` (merged into `/api/openapi.json`), `.permissions([...])`
   (boot warns when no non-admin role grants one), `.depends_on([...])`

@@ -38,7 +38,11 @@ impl Schema {
             self.tables.push(table);
         }
         for enum_def in other.enums {
-            match self.enums.iter().find(|e| e.rust_name == enum_def.rust_name) {
+            match self
+                .enums
+                .iter()
+                .find(|e| e.rust_name == enum_def.rust_name)
+            {
                 Some(existing) if existing.values != enum_def.values => {
                     return Err(crate::Error::new(format!(
                         "enum `{}` from module `{source}` conflicts with an existing enum \

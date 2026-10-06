@@ -44,3 +44,7 @@ users = [
 # `[modules.<name>]` tables configure one module each.
 [modules]
 enabled = ["contacts"]
+
+# The contacts module's settings (see its ContactsConfig).
+[modules.contacts]
+csv_delimiter = ";"

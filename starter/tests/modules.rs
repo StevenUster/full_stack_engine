@@ -56,3 +56,46 @@ async fn the_contacts_module_is_part_of_the_app() {
         1
     );
 }
+
+#[actix_web::test]
+async fn contacts_go_out_and_come_back_as_csv() {
+    let app = TestApp::new(starter::app()).await;
+    let manager = app.user("manager@test.dev", AppRole::Manager).await;
+    let user = app.user("user@test.dev", AppRole::User).await;
+
+    // The module's command, run like `./starter import-contacts file.csv`.
+    let file = std::env::temp_dir().join(format!("contacts-{}.csv", std::process::id()));
+    std::fs::write(
+        &file,
+        "name;email;company\nAda Lovelace;ada@example.com;\"Engines; Ltd\"\nAlan Turing;;\n",
+    )
+    .unwrap();
+    app.run_command("import-contacts", &[file.to_str().unwrap()])
+        .await
+        .unwrap();
+    std::fs::remove_file(file).unwrap();
+    assert_eq!(count!(Contact, &app.db, all).await.unwrap(), 2);
+
+    // Its export route checks contacts.read through `CurrentUser`; the
+    // delimiter comes from `[modules.contacts]` in fse.toml.
+    assert_eq!(
+        app.get("/contacts/export.csv")
+            .as_user(&user)
+            .send()
+            .await
+            .status,
+        404
+    );
+    let res = app
+        .get("/contacts/export.csv")
+        .as_user(&manager)
+        .send()
+        .await;
+    assert_eq!(res.status, 200);
+    assert_eq!(
+        res.body,
+        "name;email;company;phone\n\
+         Ada Lovelace;ada@example.com;\"Engines; Ltd\";\n\
+         Alan Turing;;;"
+    );
+}

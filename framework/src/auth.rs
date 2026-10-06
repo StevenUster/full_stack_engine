@@ -337,39 +337,92 @@ impl<R: Role> FromRequest for AuthUser<R> {
             let claims = read_jwt::<R>(&req)
                 .map_err(AuthError::from)
                 .map_err(Error::from)?;
+            check_session(&req, claims.sub, claims.iat).await?;
+            Ok(AuthUser { claims })
+        })
+    }
+}
 
-            // Server-side session revocation: a token is only accepted if the
-            // user still exists and the token was issued at or after the user's
-            // `sessions_valid_after` cutoff. Bumping that column (on role change,
-            // password reset, ...) or deleting the user therefore invalidates
-            // outstanding tokens immediately, instead of waiting for `exp`.
-            let data = req
-                .app_data::<actix_web::web::Data<crate::AppData>>()
-                .ok_or_else(|| Error::from(AuthError::from(JwtError::SecretNotSet)))?;
+/// Server-side session revocation: a token is only accepted if the user
+/// still exists and the token was issued after the user's
+/// `sessions_valid_after` cutoff. Bumping that column (on role change,
+/// password reset, ...) or deleting the user therefore invalidates
+/// outstanding tokens immediately, instead of waiting for `exp`.
+async fn check_session(req: &HttpRequest, user_id: i64, iat: u64) -> Result<(), Error> {
+    let data = req
+        .app_data::<actix_web::web::Data<crate::AppData>>()
+        .ok_or_else(|| Error::from(AuthError::from(JwtError::SecretNotSet)))?;
 
-            // Cached for `SESSION_CUTOFF_TTL`; this used to be a database
-            // round-trip on every authenticated request.
-            let valid_after = session_cutoff(&data.db, claims.sub)
-                .await
-                .map_err(actix_web::error::ErrorInternalServerError)?;
+    // Cached for `SESSION_CUTOFF_TTL`; this used to be a database
+    // round-trip on every authenticated request.
+    let valid_after = session_cutoff(&data.db, user_id)
+        .await
+        .map_err(actix_web::error::ErrorInternalServerError)?;
 
-            // Strictly greater, not `>=`. Both `iat` and the cutoff are whole
-            // seconds, and revocation stamps the cutoff with the current
-            // second — so `>=` accepted every token minted during that same
-            // second, meaning a stolen token issued in the same second as a
-            // password reset survived it. `>` revokes the cutoff second
-            // entirely: the cost is that a token minted in that same second is
-            // rejected even if it was issued just after the revocation, which
-            // fails closed rather than open.
-            //
-            // A negative cutoff (shouldn't happen, but the column is signed)
-            // is treated as "no cutoff".
-            match valid_after {
-                Some(cutoff) if claims.iat > u64::try_from(cutoff).unwrap_or(0) => {
-                    Ok(AuthUser { claims })
-                }
-                _ => Err(Error::from(AuthError::from(JwtError::Unauthorized))),
-            }
+    // Strictly greater, not `>=`. Both `iat` and the cutoff are whole
+    // seconds, and revocation stamps the cutoff with the current
+    // second — so `>=` accepted every token minted during that same
+    // second, meaning a stolen token issued in the same second as a
+    // password reset survived it. `>` revokes the cutoff second
+    // entirely: the cost is that a token minted in that same second is
+    // rejected even if it was issued just after the revocation, which
+    // fails closed rather than open.
+    //
+    // A negative cutoff (shouldn't happen, but the column is signed)
+    // is treated as "no cutoff".
+    match valid_after {
+        Some(cutoff) if iat > u64::try_from(cutoff).unwrap_or(0) => Ok(()),
+        _ => Err(Error::from(AuthError::from(JwtError::Unauthorized))),
+    }
+}
+
+/// Reads the session's user without naming the app's role type — the
+/// app's role is known only to `FrameworkApp::models::<R>()`, which puts a
+/// [`UserReader`] for it in the app data.
+pub(crate) type ReadUserFn =
+    fn(&HttpRequest) -> Result<(crate::models::CurrentUser, u64), JwtError>;
+
+/// The app's [`ReadUserFn`], in the app data (`None` when the app never
+/// named its role type).
+#[derive(Clone, Copy)]
+pub(crate) struct UserReader(pub(crate) Option<ReadUserFn>);
+
+pub(crate) fn read_current_user<R: Role>(
+    req: &HttpRequest,
+) -> Result<(crate::models::CurrentUser, u64), JwtError> {
+    let claims = read_jwt::<R>(req)?;
+    Ok((crate::models::CurrentUser::from_claims(&claims), claims.iat))
+}
+
+/// The signed-in user, for handlers that can't name the app's role type —
+/// a module's routes. Same checks as [`AuthUser`] (valid token, session not
+/// revoked); a visitor without one gets the 401 page. Take
+/// `Option<CurrentUser>` where signing in is optional.
+///
+/// ```ignore
+/// #[get("/contacts/export.csv")]
+/// async fn export(user: CurrentUser, data: web::Data<AppData>) -> AppResult<HttpResponse> {
+///     if !user.has_permission("contacts.read") {
+///         return Err(AppError::NoAuth);
+///     }
+///     // ...
+/// }
+/// ```
+impl FromRequest for crate::models::CurrentUser {
+    type Error = Error;
+    type Future = std::pin::Pin<Box<dyn std::future::Future<Output = Result<Self, Self::Error>>>>;
+
+    fn from_request(req: &HttpRequest, _: &mut Payload) -> Self::Future {
+        let req = req.clone();
+        Box::pin(async move {
+            let Some(read) = req.app_data::<UserReader>().and_then(|r| r.0) else {
+                return Err(actix_web::error::ErrorInternalServerError(
+                    "CurrentUser needs the app's role type: call FrameworkApp::models::<AppRole>()",
+                ));
+            };
+            let (user, iat) = read(&req).map_err(AuthError::from).map_err(Error::from)?;
+            check_session(&req, user.id(), iat).await?;
+            Ok(user)
         })
     }
 }
