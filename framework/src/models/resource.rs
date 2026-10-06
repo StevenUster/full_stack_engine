@@ -33,6 +33,11 @@ pub struct ListQuery {
     /// `(param, value)` pairs from `#[ui(filter)]` columns: the column name
     /// for exact/contains filters, `{col}_from` / `{col}_to` for ranges.
     pub filters: Vec<(String, String)>,
+    /// `(foreign-key column, id)` pairs: only rows pointing at that row —
+    /// how a record's page lists the rows of other models (and modules)
+    /// that reference it. A name that isn't a foreign-key column is
+    /// ignored.
+    pub refs: Vec<(String, i64)>,
     /// Column to sort by; must name a real column or the default order is
     /// used (`created_at DESC` when present, else primary key DESC).
     pub sort: Option<String>,

@@ -22,7 +22,8 @@
     "search_to_add": "Search to add...",
     "no_entries": "No entries yet.",
     "actions": "Actions",
-    "read_only": "This entry can't be changed."
+    "read_only": "This entry can't be changed.",
+    "more_related": "Showing the first 10."
   },
   "form_errors": {
     "required": "This field is required.",

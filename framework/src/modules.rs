@@ -92,6 +92,11 @@ impl CommandCtx {
     }
 }
 
+/// The enabled modules as `(package, name)`, in order — in the app data, for
+/// grouping the sidebar by module.
+#[derive(Clone, Default)]
+pub struct EnabledModules(pub Arc<Vec<(String, String)>>);
+
 /// A module's parsed configuration: installed as app data for handlers,
 /// and kept type-erased for [`CommandCtx::config`].
 #[derive(Clone)]

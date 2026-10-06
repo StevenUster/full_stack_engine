@@ -1,10 +1,11 @@
 ---
 /**
  * The app shell's navigation. Everything is data-driven: the framework
- * injects `nav` (the models' sidebar entries — label, icon and order come
- * from `#[model(nav(...), public_nav(...))]` and the app's translations)
- * and `user`; links that aren't a model come from the SidebarLinks
- * extension point.
+ * injects `nav_groups` (the models' sidebar entries — label, icon and order
+ * come from `#[model(nav(...), public_nav(...))]` and the app's
+ * translations — grouped by module, each module's under its title) and
+ * `user`; links that aren't a model come from the SidebarLinks extension
+ * point.
  */
 import { ssr } from "fse-ssr/ssr";
 import Logo from "./Logo.astro";
@@ -13,7 +14,7 @@ import NavLink from "./NavLink.astro";
 import SidebarLinks from "./SidebarLinks.astro";
 import type { ShellContext } from "../types";
 
-const { t, nav, user, lang_prefix } = ssr<ShellContext>();
+const { t, nav_groups, user, lang_prefix } = ssr<ShellContext>();
 ---
 
 <div
@@ -72,10 +73,19 @@ const { t, nav, user, lang_prefix } = ssr<ShellContext>();
 
     <SidebarLinks />
 
-    {nav.map((item) => (
-      <NavLink href={`${lang_prefix}${item.href}`} label={item.label}>
-        <NavIcon name={item.icon} />
-      </NavLink>
+    {nav_groups.map((group) => (
+      <div class="space-y-0.5">
+        {group.label && (
+          <p class="sidebar-label px-3 pt-4 pb-1 text-xs font-semibold uppercase tracking-wide text-secondary-400 truncate">
+            {group.label}
+          </p>
+        )}
+        {group.entries.map((item) => (
+          <NavLink href={`${lang_prefix}${item.href}`} label={item.label}>
+            <NavIcon name={item.icon} />
+          </NavLink>
+        ))}
+      </div>
     ))}
   </nav>
 

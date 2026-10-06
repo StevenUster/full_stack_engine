@@ -37,6 +37,11 @@ pub use routes::{RouteInfo, RouteKind, mount_all, route_table};
 ///   not — one per `public_nav(...)` public list. `label` is already
 ///   translated: `t.models.<table>.nav` (`public_nav` for the public entry),
 ///   else `t.models.<table>.title`, else the table name made readable.
+/// - `nav_groups`: the same entries grouped by where the model comes from —
+///   `[{ "module", "label", "entries" }]`: the app's own models first
+///   (`module` and `label` null), then one group per enabled module in
+///   `fse.toml` order, labelled `t.modules.<package>.title` (else the
+///   module's name made readable). Groups without entries are left out.
 /// - `user`: `{ "id", "role", "is_admin", "can_read_users" }` when signed in
 ///   (absent otherwise).
 ///
@@ -50,10 +55,15 @@ pub fn inject_nav<R: crate::structs::Role>(
     let claims = crate::auth::read_jwt::<R>(req).ok();
     let user = claims.as_ref().map(CurrentUser::from_claims);
     let nav = nav_entries(value.get("t"), user.as_ref());
+    let modules = req
+        .app_data::<crate::modules::EnabledModules>()
+        .map_or(&[][..], |m| m.0.as_slice());
+    let groups = nav_groups(value.get("t"), &nav, modules);
     let Some(obj) = value.as_object_mut() else {
         return;
     };
     obj.insert("nav".to_string(), serde_json::Value::Array(nav));
+    obj.insert("nav_groups".to_string(), serde_json::Value::Array(groups));
     if let Some(claims) = claims {
         obj.insert(
             "user".to_string(),
@@ -97,6 +107,7 @@ fn nav_entries(
                     "label": label,
                     "icon": nav.icon.unwrap_or("table"),
                     "public": public,
+                    "krate": m.krate,
                 }),
             ));
         };
@@ -117,6 +128,41 @@ fn nav_entries(
     // registration (table-name) order.
     entries.sort_by_key(|(order, index, _)| (order.is_none(), *order, *index));
     entries.into_iter().map(|(_, _, entry)| entry).collect()
+}
+
+/// `nav` grouped by module: the entries whose crate isn't an enabled
+/// module (the app's own) first, then each module's, in `modules` order.
+fn nav_groups(
+    t: Option<&serde_json::Value>,
+    nav: &[serde_json::Value],
+    modules: &[(String, String)],
+) -> Vec<serde_json::Value> {
+    let is_module = |krate: &str| modules.iter().any(|(package, _)| package == krate);
+    let mut groups = Vec::new();
+    let own: Vec<&serde_json::Value> = nav
+        .iter()
+        .filter(|e| !e["krate"].as_str().is_some_and(is_module))
+        .collect();
+    if !own.is_empty() {
+        groups.push(serde_json::json!({ "module": null, "label": null, "entries": own }));
+    }
+    for (package, name) in modules {
+        let entries: Vec<&serde_json::Value> = nav
+            .iter()
+            .filter(|e| e["krate"].as_str() == Some(package.as_str()))
+            .collect();
+        if entries.is_empty() {
+            continue;
+        }
+        let label = t
+            .and_then(|t| t.get("modules"))
+            .and_then(|m| m.get(package))
+            .and_then(|m| m.get("title"))
+            .and_then(serde_json::Value::as_str)
+            .map_or_else(|| humanize(name), str::to_string);
+        groups.push(serde_json::json!({ "module": package, "label": label, "entries": entries }));
+    }
+    groups
 }
 
 /// `event_letters` → `Event letters`: the label of a model nobody translated.
@@ -907,6 +953,42 @@ impl ModelMeta {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nav_groups_put_the_apps_entries_first_then_each_modules() {
+        let entry = |table: &str, krate: &str| serde_json::json!({ "table": table, "krate": krate, "href": format!("/{table}") });
+        let nav = [
+            entry("contacts", "crm"),
+            entry("products", "starter"),
+            entry("orders", "fse-shop"),
+            entry("deals", "crm"),
+        ];
+        let modules = [
+            ("fse-shop".to_string(), "shop".to_string()),
+            ("crm".to_string(), "crm".to_string()),
+            ("billing".to_string(), "billing".to_string()),
+        ];
+        let t = serde_json::json!({ "modules": { "crm": { "title": "CRM" } } });
+        let groups = nav_groups(Some(&t), &nav, &modules);
+        let tables = |g: &serde_json::Value| -> Vec<String> {
+            g["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|e| e["table"].as_str().unwrap().to_string())
+                .collect()
+        };
+        assert_eq!(groups.len(), 3, "billing has no entries");
+        assert!(groups[0]["module"].is_null() && groups[0]["label"].is_null());
+        assert_eq!(tables(&groups[0]), ["products"]);
+        assert_eq!(
+            groups[1]["label"], "Shop",
+            "untranslated: the name, readable"
+        );
+        assert_eq!(tables(&groups[1]), ["orders"]);
+        assert_eq!(groups[2]["label"], "CRM");
+        assert_eq!(tables(&groups[2]), ["contacts", "deals"]);
+    }
     use fse_schema::SqlType;
 
     fn column(name: &str, ty: SqlType) -> ColumnDef {

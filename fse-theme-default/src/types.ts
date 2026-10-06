@@ -116,6 +116,22 @@ export interface ModelFormPage {
   actions: string[];
   /** The parent row, for a nested model (else null). */
   parent: ParentContext | null;
+  /** Rows of other models (and modules) pointing at this one. */
+  related: RelatedPanel[];
+}
+
+/**
+ * One model's rows that point at a record through a foreign key — the
+ * first ten, with `more` when there are others.
+ */
+export interface RelatedPanel {
+  table: string;
+  base_path: string;
+  /** Set when the model points here through several columns. */
+  label_column: string | null;
+  total: number;
+  more: boolean;
+  rows: { id: number; title: string }[];
 }
 
 /** `fse/links` — the rows of another model linked to one row. */
@@ -142,6 +158,19 @@ export interface NavItem {
   icon: string;
   /** The public list's entry rather than the admin page. */
   public: boolean;
+  /** The cargo package defining the model (the app's or a module's). */
+  krate: string;
+}
+
+/**
+ * `nav` grouped by origin: the app's own models first (`module` and
+ * `label` null), then one group per enabled module, labelled
+ * `t.modules.<package>.title`.
+ */
+export interface NavGroup {
+  module: string | null;
+  label: string | null;
+  entries: NavItem[];
 }
 
 /** The signed-in user as injected by the framework (absent when signed out). */
@@ -155,6 +184,7 @@ export interface SessionUser {
 /** Context keys every page receives, whatever renders it. */
 export interface ShellContext {
   nav: NavItem[];
+  nav_groups: NavGroup[];
   user?: SessionUser;
   lang_prefix: string;
 }

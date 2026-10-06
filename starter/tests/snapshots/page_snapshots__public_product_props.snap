@@ -109,6 +109,7 @@ expression: "serde_json::to_string_pretty(&props).unwrap()"
     "title_field": "name"
   },
   "nav": [],
+  "nav_groups": [],
   "row": {
     "created_at": "[timestamp]",
     "created_at_display": "[timestamp]",
@@ -220,6 +221,7 @@ expression: "serde_json::to_string_pretty(&props).unwrap()"
       "filter": "Filter",
       "from": "from",
       "linked": "Linked",
+      "more_related": "Showing the first 10.",
       "new": "New",
       "next": "Next",
       "no_entries": "No entries yet.",
@@ -275,6 +277,11 @@ expression: "serde_json::to_string_pretty(&props).unwrap()"
           "published": "Published"
         },
         "title": "Products"
+      }
+    },
+    "modules": {
+      "contacts": {
+        "title": "Address book"
       }
     },
     "my_orders": {

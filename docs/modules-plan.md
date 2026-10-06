@@ -215,7 +215,31 @@ Original plan:
   translation types.
 - Docker: the theme stage copies `.fse/modules`.
 
-### 5. Composition (ERP)
+### 5. Composition (ERP) — DONE (2026-10-07), except `extends`
+
+Delivered:
+- **Related panels:** a generated record page lists, per (model, foreign
+  key) pointing at it, the first 10 rows the viewer may read (permission +
+  scope) as `related` — across modules, no code. `ListQuery.refs` (and
+  `?ref.<column>=<id>` on list URLs) filters by a foreign key; nested
+  models stay subpages, empty panels are left out.
+- **Events:** `events::emit(&db, &E)` + `#[on_event] async fn f(e: &E,
+  db: &Db)` (inventory-registered, ordered by path, first error stops);
+  the generated CRUD emits `RowSaved`/`RowDeleted` after the model hooks.
+- **Permission wildcards:** `"crm.*"` in `define_roles!`.
+- **Sidebar groups:** `nav_groups` — the app's entries, then one group per
+  enabled module titled `t.modules.<package>.title`; `nav` stays flat. The
+  default theme's Sidebar renders the groups.
+
+Not done, on purpose for now:
+- `#[model(extends = Customer)]` — editing two tables in one generated
+  form is a large change. Meanwhile: a 1:1 model with a unique foreign key
+  shows as a related panel with its own form, and the `record-panels` slot
+  takes custom UI.
+- Bridge-module suggestions in `fse module add` — the pattern itself (a
+  module depending on both, holding listeners and panels) needs nothing new.
+
+Original plan:
 - **Related records across modules, no code:** a generated detail page shows
   panels for every model with a foreign key to it — Ecommerce's `Order`
   (`customer_id → Customer`) appears as an "Orders" panel on CRM's customer

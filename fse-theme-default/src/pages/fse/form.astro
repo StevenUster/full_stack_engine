@@ -7,9 +7,11 @@
  * row) the same form renders disabled and without a save button. An
  * existing row also shows its allowed row actions and links to its nested
  * models and link tables; a nested model links back to its parent row.
- * Below the form, the `record-panels` slot: extra panels from a child theme
- * or modules (`src/slots/record-panels/*.astro`, which check `meta.table`
- * to pick the models they extend).
+ * Below the form: `related` — the rows of other models (and modules)
+ * that point at this one through a foreign key, one panel each — then the
+ * `record-panels` slot: extra panels from a child theme or modules
+ * (`src/slots/record-panels/*.astro`, which check `meta.table` to pick the
+ * models they extend).
  */
 import Slot from "fse-ssr/Slot.astro";
 import { ssr } from "fse-ssr/ssr";
@@ -17,7 +19,7 @@ import type { SsrValue } from "fse-ssr/ssr";
 import Layout from "../../layouts/Layout.astro";
 import type { ModelFormPage } from "../../types";
 
-const { t, lang_prefix, meta, row, errors, is_new, can_edit, can_delete, actions, parent } =
+const { t, lang_prefix, meta, row, errors, is_new, can_edit, can_delete, actions, parent, related } =
   ssr<ModelFormPage>();
 const title = t.models[meta.table].title ?? meta.table;
 const formErrors = t.form_errors as Record<string, SsrValue<string>>;
@@ -159,6 +161,30 @@ const inputClass =
         ))}
       </div>
     )}
+
+    {related.map((panel) => (
+      <section class="mt-8">
+        <h2 class="mb-2 text-base font-semibold text-secondary-900">
+          {t.models[panel.table].title ?? panel.table}
+          {panel.label_column && (
+            <span class="font-normal text-secondary-500"> · {t.models[panel.table].fields[panel.label_column] ?? panel.label_column}</span>
+          )}
+          <span class="ml-1 text-sm font-normal text-secondary-500">({panel.total})</span>
+        </h2>
+        <ul class="divide-y divide-secondary-100 rounded-lg border border-secondary-100 bg-white">
+          {panel.rows.map((item) => (
+            <li>
+              <a class="block px-4 py-2 text-sm text-secondary-800 hover:bg-secondary-50" href={`${lang_prefix}${panel.base_path}/${item.id}`}>
+                {item.title}
+              </a>
+            </li>
+          ))}
+        </ul>
+        {panel.more && (
+          <p class="mt-1 text-xs text-secondary-500">{t.model_ui.more_related ?? "Showing the first 10."}</p>
+        )}
+      </section>
+    ))}
 
     <Slot name="record-panels" />
   </main>

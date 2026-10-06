@@ -958,6 +958,10 @@ async fn render_form(
     if can_edit {
         add_relation_options(meta, data, &cx.user, &mut meta_ctx).await?;
     }
+    let related = match row["id"].as_i64() {
+        Some(id) if !is_new => related_panels(meta, data, &cx.user, id).await?,
+        _ => Vec::new(),
+    };
     let ctx = json!({
         "meta": meta_ctx,
         "row": row,
@@ -967,6 +971,7 @@ async fn render_form(
         "can_delete": can_delete,
         "actions": actions,
         "parent": cx.parent,
+        "related": related,
     });
     let name = template_name(
         data,
@@ -974,6 +979,73 @@ async fn render_form(
         "fse/form",
     );
     Ok(req.render_tpl(&name, &ctx).await)
+}
+
+/// How many rows a related panel shows.
+const PANEL_ROWS: i64 = 10;
+
+/// The rows of other models that point at this one through a foreign key —
+/// across modules, without either side knowing the other: an Ecommerce
+/// `Order.customer_id` shows up as an "orders" panel on CRM's customer page.
+/// One panel per (model, foreign-key column) with rows, the first
+/// [`PANEL_ROWS`] of them as `{ id, title }`, each model's permission and
+/// scope applied. Nested models are left out (they are the row's subpages),
+/// and so are empty panels. `label_column` is set when a model points here
+/// through several columns, to tell its panels apart.
+async fn related_panels(
+    meta: &'static ModelMeta,
+    data: &AppData,
+    user: &CurrentUser,
+    id: i64,
+) -> AppResult<Vec<Value>> {
+    let mut panels = Vec::new();
+    for other in registered_models() {
+        if other.ui.disabled
+            || other.parent().is_some()
+            || !user.has_permission(&other.read_permission())
+        {
+            continue;
+        }
+        let columns: Vec<&str> = other
+            .table
+            .columns
+            .iter()
+            .filter(|c| {
+                c.references.as_ref().is_some_and(|fk| {
+                    fk.table == meta.table.struct_name || fk.table == meta.table.name
+                })
+            })
+            .map(|c| c.name.as_str())
+            .collect();
+        for column in &columns {
+            let q = ListQuery {
+                refs: vec![((*column).to_string(), id)],
+                page: 1,
+                per_page: PANEL_ROWS,
+                ..ListQuery::default()
+            };
+            let result = other
+                .resource
+                .list(&data.db, Access::user(user), &q)
+                .await?;
+            if result.total == 0 {
+                continue;
+            }
+            panels.push(json!({
+                "table": other.table.name,
+                "base_path": other.base_path(),
+                "label_column": (columns.len() > 1).then_some(*column),
+                "total": result.total,
+                "more": result.total > PANEL_ROWS,
+                "rows": result
+                    .rows
+                    .iter()
+                    .map(|r| json!({ "id": r["id"], "title": r[other.ui.title_field] }))
+                    .collect::<Vec<_>>(),
+            }));
+        }
+    }
+    Ok(panels)
 }
 
 /// Foreign-key form columns get `options: [{ id, title }]` — the related
@@ -1187,6 +1259,16 @@ fn list_query(meta: &ModelMeta, params: &HashMap<String, String>) -> ListQuery {
             .filter_map(|param| {
                 let value = params.get(&param)?.trim();
                 (!value.is_empty()).then(|| (param, value.to_string()))
+            })
+            .collect(),
+        // `?ref.customer_id=5`: the rows pointing at one row.
+        refs: params
+            .iter()
+            .filter_map(|(key, value)| {
+                Some((
+                    key.strip_prefix("ref.")?.to_string(),
+                    value.trim().parse().ok()?,
+                ))
             })
             .collect(),
         sort: params.get("sort").cloned().filter(|s| !s.is_empty()),

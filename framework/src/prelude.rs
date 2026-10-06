@@ -35,6 +35,9 @@ pub use crate::models::{
 };
 // What a module crate's `pub fn module()` returns, and what its commands get.
 pub use crate::modules::{CommandCtx, ModuleDef};
+// Events between modules: `emit(&db, &MyEvent { .. })`, `#[on_event]`.
+pub use crate::events::{self, RowDeleted, RowSaved, emit};
+pub use full_stack_engine_macros::on_event;
 
 // The fse ORM: the `#[model]` / `#[derive(Table)]` structs in `src/models/`
 // define the schema

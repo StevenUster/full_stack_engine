@@ -17,5 +17,10 @@
     "export": "Als CSV herunterladen",
     "empty": "Noch keine Kontakte.",
     "widget": "Kontakte im Adressbuch"
+  },
+  "modules": {
+    "contacts": {
+      "title": "Adressbuch"
+    }
   }
 }

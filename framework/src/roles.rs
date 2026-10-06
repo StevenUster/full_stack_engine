@@ -84,7 +84,17 @@ macro_rules! define_roles {
                 let declared: &[&str] = match self {
                     $( Self::$variant => &[$($perm),*] ),+
                 };
-                declared.contains(&permission)
+                // `"crm.*"` grants every `crm.<something>` — a whole
+                // module's permissions in one entry.
+                declared.iter().any(|d| {
+                    *d == permission
+                        || d.strip_suffix(".*").is_some_and(|base| {
+                            permission
+                                .strip_prefix(base)
+                                .and_then(|rest| rest.strip_prefix('.'))
+                                .is_some_and(|rest| !rest.is_empty())
+                        })
+                })
             }
         }
 

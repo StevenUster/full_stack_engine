@@ -32,6 +32,11 @@ async fn the_contacts_module_is_part_of_the_app() {
     let res = app.get("/admin/contacts").as_user(&manager).send().await;
     assert_eq!(res.status, 200);
     assert!(res.body.contains(entry), "sidebar entry");
+    // ...under the module's own heading (`t.modules.contacts.title`).
+    assert!(
+        res.body.contains("truncate\">Address book</p>"),
+        "sidebar group heading"
+    );
     assert!(res.body.contains("Contacts"));
 
     let res = app

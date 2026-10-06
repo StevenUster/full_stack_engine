@@ -10,6 +10,7 @@
 
 use proc_macro::TokenStream;
 
+mod events;
 mod link;
 mod model;
 mod modules;
@@ -133,6 +134,27 @@ pub fn themes(input: TokenStream) -> TokenStream {
 #[proc_macro]
 pub fn modules(input: TokenStream) -> TokenStream {
     modules::expand(input.into())
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
+}
+
+/// Registers an async function as a listener of an event — the type its
+/// first parameter references:
+///
+/// ```ignore
+/// #[on_event]
+/// async fn log_purchase(event: &OrderPlaced, db: &Db) -> AppResult<()> {
+///     // ...
+///     Ok(())
+/// }
+/// ```
+///
+/// `full_stack_engine::events::emit(db, &OrderPlaced { .. })` then runs it,
+/// in every app that links the crate it is in.
+#[proc_macro_attribute]
+pub fn on_event(args: TokenStream, input: TokenStream) -> TokenStream {
+    let item = syn::parse_macro_input!(input as syn::ItemFn);
+    events::expand(args.into(), &item)
         .unwrap_or_else(syn::Error::into_compile_error)
         .into()
 }

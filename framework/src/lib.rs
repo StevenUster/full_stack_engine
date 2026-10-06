@@ -23,6 +23,7 @@ pub mod config;
 pub mod cron;
 pub mod dev;
 pub mod error;
+pub mod events;
 pub mod filters;
 pub mod forms;
 pub mod i18n;
@@ -51,6 +52,8 @@ pub use inventory;
 /// `Vec<modules::ModuleDef>` for [`FrameworkApp::modules`]. See the macro's
 /// documentation.
 pub use full_stack_engine_macros::modules;
+/// Registers an async function as an event listener — see [`events`].
+pub use full_stack_engine_macros::on_event;
 /// Every theme in the app's `themes/` folder, embedded, with the active one
 /// from `fse.toml` — a [`themes::ThemeSet`]. See the macro's documentation.
 pub use full_stack_engine_macros::themes;
@@ -162,6 +165,8 @@ impl AppData {
         self.inject_request_locale(req, value);
         if let Some(obj) = value.as_object_mut() {
             obj.entry("nav").or_insert_with(|| serde_json::json!([]));
+            obj.entry("nav_groups")
+                .or_insert_with(|| serde_json::json!([]));
         }
     }
 
@@ -1106,6 +1111,19 @@ impl FrameworkApp {
         Ok(config_installs)
     }
 
+    /// The modules as `(package, name)`, for grouping the sidebar.
+    fn enabled_modules(&self) -> modules::EnabledModules {
+        modules::EnabledModules(std::sync::Arc::new(
+            self.modules
+                .iter()
+                .map(|m| {
+                    let package = m.app_config.map_or(m.name, |(package, _)| package);
+                    (package.to_string(), m.name.to_string())
+                })
+                .collect(),
+        ))
+    }
+
     /// The app's API document with the modules' hand-written paths merged
     /// in below its own.
     fn merged_api_docs(&self) -> Option<std::sync::Arc<models::openapi::ApiDocs>> {
@@ -1228,6 +1246,7 @@ impl FrameworkApp {
         // the token buckets), so the site-wide per-IP limit is enforced for the
         // whole process rather than per worker thread. Configured exempt
         // prefixes (e.g. a public `/api`) skip the limiter entirely.
+        let enabled_modules = self.enabled_modules();
         let exempt: Vec<String> = self
             .rate_limit_exempt_prefixes
             .iter()
@@ -1256,6 +1275,7 @@ impl FrameworkApp {
             rate_limit,
             page_contexts: web::Data::new(page_contexts),
             user_reader: auth::UserReader(self.user_reader),
+            enabled_modules,
             config_installs,
             cfg,
         })
@@ -1288,6 +1308,7 @@ pub(crate) struct AppStack {
     rate_limit: rate_limiter::RateLimit<rate_limiter::ProxyIpExceptPaths>,
     page_contexts: web::Data<PageContexts>,
     user_reader: auth::UserReader,
+    enabled_modules: modules::EnabledModules,
     config_installs: Vec<modules::ParsedConfig>,
 }
 
@@ -1348,6 +1369,7 @@ impl AppStack {
         let mut app = App::new()
             .app_data(self.page_contexts.clone())
             .app_data(self.user_reader)
+            .app_data(self.enabled_modules.clone())
             .app_data(web::Data::new(self.app_data()))
             // Resolve the request language (and in Path mode strip a
             // /{lang} prefix) before any routing happens.

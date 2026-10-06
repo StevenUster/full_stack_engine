@@ -8,7 +8,7 @@ use full_stack_engine::prelude::Role;
 
 define_roles! {
     (Admin,   "admin",   ["all"]),
-    (Manager, "manager", ["users.read", "users.write"]),
+    (Manager, "manager", ["users.read", "users.write", "crm.*"]),
     (User,    "user",    []),
     (None,    "none",    ["none"]),
 }
@@ -36,4 +36,15 @@ fn empty_permission_string_is_not_a_wildcard() {
 fn unknown_role_strings_map_to_the_none_role() {
     assert!(AppRole::from_role_str("nonsense").is_none());
     assert!(AppRole::from_role_str("ADMIN").is_admin());
+}
+
+#[test]
+fn a_wildcard_grants_one_modules_permissions_only() {
+    assert!(AppRole::Manager.has_permission("crm.read"));
+    assert!(AppRole::Manager.has_permission("crm.deals.write"));
+    assert!(!AppRole::Manager.has_permission("crm"));
+    assert!(!AppRole::Manager.has_permission("crm."));
+    assert!(!AppRole::Manager.has_permission("crmx.read"));
+    assert!(!AppRole::Manager.has_permission("shop.read"));
+    assert!(!AppRole::Manager.has_permission("*"));
 }

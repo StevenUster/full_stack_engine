@@ -17,5 +17,10 @@
     "export": "Download as CSV",
     "empty": "No contacts yet.",
     "widget": "contacts in the address book"
+  },
+  "modules": {
+    "contacts": {
+      "title": "Address book"
+    }
   }
 }

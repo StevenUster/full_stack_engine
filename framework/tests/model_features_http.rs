@@ -133,6 +133,31 @@ struct TeamBadge {
 
 static LINK_LOG: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
+/// What the generated CRUD emits, as another module would follow it.
+static ROW_EVENTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+#[full_stack_engine::on_event]
+async fn task_saved(event: &full_stack_engine::events::RowSaved, _db: &Db) -> AppResult<()> {
+    if event.table == "tasks" {
+        ROW_EVENTS
+            .lock()
+            .unwrap()
+            .push(format!("saved {} {}", event.id, event.created));
+    }
+    Ok(())
+}
+
+#[full_stack_engine::on_event]
+async fn task_deleted(event: &full_stack_engine::events::RowDeleted, _db: &Db) -> AppResult<()> {
+    if event.table == "tasks" {
+        ROW_EVENTS
+            .lock()
+            .unwrap()
+            .push(format!("deleted {}", event.id));
+    }
+    Ok(())
+}
+
 impl ModelHooks for TeamBadge {
     async fn after_save(&self, _db: &Db, _user: &CurrentUser, created: bool) -> AppResult<()> {
         LINK_LOG
@@ -555,6 +580,41 @@ async fn model_features_over_http() {
     );
     assert_eq!(status, 302);
     let task = id_from(location);
+    assert_eq!(*ROW_EVENTS.lock().unwrap(), [format!("saved {task} true")]);
+
+    // The member's page lists what points at it — the task — as a related
+    // panel, without either model naming the other's page.
+    let (_, _, ctx) = call!(
+        app,
+        test::TestRequest::get()
+            .uri(&format!("/teams/{falcons}/members/{adam}"))
+            .cookie(coach.clone())
+    );
+    assert_eq!(
+        ctx["related"].as_array().unwrap().len(),
+        1,
+        "{}",
+        ctx["related"]
+    );
+    let panel = &ctx["related"][0];
+    assert_eq!(panel["table"], "tasks");
+    assert_eq!(panel["base_path"], "/tasks");
+    assert_eq!(panel["total"], 1);
+    assert_eq!(panel["rows"][0]["id"], task);
+    assert_eq!(panel["rows"][0]["title"], "Warm up");
+    assert!(panel["label_column"].is_null());
+    let (_, _, ctx) = call!(
+        app,
+        test::TestRequest::get()
+            .uri("/tasks/create")
+            .cookie(coach.clone())
+    );
+    assert_eq!(
+        ctx["related"],
+        serde_json::json!([]),
+        "nothing on a new row"
+    );
+
     let (_, _, ctx) = call!(
         app,
         test::TestRequest::get().uri("/tasks").cookie(coach.clone())
@@ -588,6 +648,10 @@ async fn model_features_over_http() {
             .set_form([("title", "Warm up!"), ("member_id", &adam.to_string())])
     );
     assert_eq!(status, 302);
+    assert_eq!(
+        ROW_EVENTS.lock().unwrap().last().unwrap(),
+        &format!("saved {task} false")
+    );
 
     // ---- private columns: signed-in only, invisible and unusable publicly.
     let (_, _, _) = call!(
@@ -703,6 +767,10 @@ async fn model_features_over_http() {
             .set_form([("_back", "https://evil.test")])
     );
     assert_eq!(status, 303);
+    assert_eq!(
+        ROW_EVENTS.lock().unwrap().last().unwrap(),
+        &format!("deleted {task}")
+    );
     assert_eq!(location.unwrap(), "/tasks", "an outside _back is ignored");
     assert_eq!(
         *LINK_LOG.lock().unwrap(),

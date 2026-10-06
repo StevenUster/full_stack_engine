@@ -411,6 +411,39 @@ fn emit_list(
         }
     };
 
+    // Foreign-key equality (`ListQuery::refs`): the rows that point at one
+    // row of another model.
+    let ref_arms: Vec<TokenStream> = cols
+        .iter()
+        .filter(|c| c.def.references.is_some())
+        .map(|c| {
+            let name = &c.def.name;
+            let cid = col_const(name);
+            let guard = if c.ui.private {
+                quote!(if !__public)
+            } else {
+                quote!()
+            };
+            quote! {
+                #name #guard => {
+                    __cond = #models::and_opt(__cond, #ident::#cid.eq(*__id));
+                }
+            }
+        })
+        .collect();
+    let refs = if ref_arms.is_empty() {
+        quote!()
+    } else {
+        quote! {
+            for (__name, __id) in &q.refs {
+                match __name.as_str() {
+                    #(#ref_arms)*
+                    _ => {}
+                }
+            }
+        }
+    };
+
     // Only visible columns are sortable: ordering by a hidden column (a
     // password hash, a token) would leak information about it.
     let sort_arms = cols.iter().filter(|c| !c.def.json && !c.hidden).map(|c| {
@@ -484,6 +517,7 @@ fn emit_list(
                     __fse_scope(db, __access).await?;
                 #search
                 #filters
+                #refs
                 let mut __sel = #ident::find();
                 if let ::core::option::Option::Some(__c) = __cond {
                     __sel = __sel.filter(__c);
@@ -853,12 +887,26 @@ fn emit_write(ident: &syn::Ident, cols: &[ColInfo], kind: Write, possible: bool)
         Write::Create => quote! {
             let __row = ::fse_orm::insert!(#ident, db, #(#assigns),*).await?;
             #hooks::after_save(&__row, db, __user, true).await?;
+            ::full_stack_engine::events::emit(db, &::full_stack_engine::events::RowSaved {
+                table: <#ident>::TABLE,
+                id: __row.id,
+                created: true,
+                user_id: __user.id(),
+            })
+            .await?;
             ::core::result::Result::Ok(::core::result::Result::Ok(__row.id))
         },
         Write::Update => quote! {
             ::fse_orm::update!(#ident, db, id == __id; #(#assigns),*).await?;
             let __row = #ident::fetch(db, __id).await?.ok_or_else(__fse_not_found)?;
             #hooks::after_save(&__row, db, __user, false).await?;
+            ::full_stack_engine::events::emit(db, &::full_stack_engine::events::RowSaved {
+                table: <#ident>::TABLE,
+                id: __id,
+                created: false,
+                user_id: __user.id(),
+            })
+            .await?;
             ::core::result::Result::Ok(::core::result::Result::Ok(()))
         },
     };
@@ -1109,6 +1157,12 @@ fn emit_delete(ident: &syn::Ident) -> TokenStream {
                 #hooks::before_delete(&__stored, db, __user).await?;
                 #ident::delete(db, id).await?;
                 #hooks::after_delete(__stored, db, __user).await?;
+                ::full_stack_engine::events::emit(db, &::full_stack_engine::events::RowDeleted {
+                    table: <#ident>::TABLE,
+                    id,
+                    user_id: __user.id(),
+                })
+                .await?;
                 ::core::result::Result::Ok(())
             })
         }

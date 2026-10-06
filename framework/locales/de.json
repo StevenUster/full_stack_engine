@@ -22,7 +22,8 @@
     "search_to_add": "Suchen zum Hinzufügen...",
     "no_entries": "Noch keine Einträge.",
     "actions": "Aktionen",
-    "read_only": "Dieser Eintrag kann nicht geändert werden."
+    "read_only": "Dieser Eintrag kann nicht geändert werden.",
+    "more_related": "Die ersten 10 werden angezeigt."
   },
   "form_errors": {
     "required": "Dieses Feld ist erforderlich.",

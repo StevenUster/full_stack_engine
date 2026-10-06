@@ -404,8 +404,13 @@ async fn nav_context_lists_readable_models_for_the_signed_in_user() {
             "label": "Posts",
             "icon": "table",
             "public": false,
+            "krate": "full_stack_engine",
         }])
     );
+    // Without modules, every entry is the app's own: one unlabelled group.
+    assert_eq!(ctx["nav_groups"].as_array().unwrap().len(), 1);
+    assert!(ctx["nav_groups"][0]["label"].is_null());
+    assert_eq!(ctx["nav_groups"][0]["entries"], ctx["nav"]);
     assert_eq!(ctx["user"]["role"], "viewer");
     assert_eq!(ctx["user"]["can_read_users"], false);
 
