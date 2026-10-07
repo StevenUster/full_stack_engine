@@ -1,0 +1,14 @@
+---
+/**
+ * Extension point: the app's and modules' own sections of the admin
+ * settings page, rendered below maintenance mode. Filled through the
+ * `admin-settings-sections` slot: every
+ * `src/slots/admin-settings-sections/*.astro` of a child theme or a module.
+ * Their data comes through `page_context("admin/settings", ...)`, their
+ * forms post to the app's or module's own routes. Overriding this file
+ * replaces every contribution.
+ */
+import Slot from "fse-ssr/Slot.astro";
+---
+
+<Slot name="admin-settings-sections" />

@@ -88,14 +88,32 @@ where
     F: Fn() -> Result<(), Box<dyn std::error::Error>> + Send + Sync + 'static,
 {
     let job_name = job_name.to_string();
+    let job_action = std::sync::Arc::new(job_action);
 
+    // Scheduled as an async job so it can consult the maintenance switch
+    // first; the job itself still runs synchronously, on the blocking pool.
     sched
-        .add(Job::new(schedule, move |_uuid, _l| {
-            let span = job_span(&job_name);
-            let _entered = span.enter();
-            if let Err(e) = execute_job(&job_name, rotation, &job_action) {
-                error!("Job {job_name} failed: {e}");
-            }
+        .add(Job::new_async(schedule, move |_uuid, _l| {
+            let job_name = job_name.clone();
+            let job_action = job_action.clone();
+            Box::pin(async move {
+                let span = job_span(&job_name);
+                if skipped_for_maintenance(&job_name)
+                    .instrument(span.clone())
+                    .await
+                {
+                    return;
+                }
+                let run = actix_web::rt::task::spawn_blocking(move || {
+                    let _entered = span.enter();
+                    if let Err(e) = execute_job(&job_name, rotation, &*job_action) {
+                        error!("Job {job_name} failed: {e}");
+                    }
+                });
+                if let Err(e) = run.await {
+                    error!("Job panicked: {e}");
+                }
+            })
         })?)
         .await?;
 
@@ -170,12 +188,26 @@ where
 {
     let span = job_span(&job_name);
     async {
+        if skipped_for_maintenance(&job_name).await {
+            return;
+        }
         if let Err(e) = execute_job_async(&job_name, rotation, job_action).await {
             error!("Job {job_name} failed: {e}");
         }
     }
     .instrument(span)
     .await;
+}
+
+/// True (and logged) when maintenance mode is on: a run then would write
+/// rows or send mail that restoring the pre-deployment backup forgets, and
+/// the next run would do it all again. See [`crate::maintenance`].
+async fn skipped_for_maintenance(job_name: &str) -> bool {
+    let paused = crate::maintenance::cron_paused().await;
+    if paused {
+        info!("{job_name} skipped: maintenance mode is on");
+    }
+    paused
 }
 
 /// The span one run of a job executes in: a new trace per run, named after the

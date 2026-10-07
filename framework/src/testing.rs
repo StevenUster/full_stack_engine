@@ -308,6 +308,9 @@ impl TestApp {
                 .await
                 .map_err(|e| format!("migrations: {e}"))?;
         }
+        crate::settings::ensure_table(&db)
+            .await
+            .map_err(|e| format!("fse_settings: {e}"))?;
         app.run_startup_hooks(&db).await;
         let commands = app.all_commands();
         let cfg = std::sync::Arc::new(config(TEST_SECRET));

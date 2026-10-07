@@ -53,6 +53,13 @@ export interface SettingsPage {
   email_error?: string;
 }
 
+/** `/admin/settings` (framework `settings` module). */
+export interface AdminSettingsPage {
+  maintenance_enabled: boolean;
+  /** Holds `admin_settings.write`: may change settings. */
+  can_write: boolean;
+}
+
 export interface ErrorPage {
   error: string;
 }

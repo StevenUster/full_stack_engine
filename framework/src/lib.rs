@@ -28,6 +28,7 @@ pub mod filters;
 pub mod forms;
 pub mod i18n;
 pub mod mail;
+pub mod maintenance;
 pub mod models;
 pub mod modules;
 pub mod observability;
@@ -37,6 +38,7 @@ pub mod prelude;
 pub mod qr;
 pub mod rate_limiter;
 pub mod roles;
+pub mod settings;
 pub mod structs;
 pub mod testing;
 pub mod text;
@@ -167,6 +169,10 @@ impl AppData {
             obj.entry("nav").or_insert_with(|| serde_json::json!([]));
             obj.entry("nav_groups")
                 .or_insert_with(|| serde_json::json!([]));
+            // Only while it is on, so the key costs a page nothing otherwise.
+            if req.extensions().get::<maintenance::Active>().is_some() {
+                obj.insert("maintenance_mode".to_string(), serde_json::json!(true));
+            }
         }
     }
 
@@ -759,14 +765,21 @@ impl FrameworkApp {
         self
     }
 
-    /// Every command: the app's, then each module's (an app command shadows
-    /// a module's of the same name; the first module wins between modules).
+    /// Every command: the app's, then each module's, then the framework's
+    /// own (`maintenance`). An app command shadows a module's or the
+    /// framework's of the same name; the first module wins between modules.
     pub(crate) fn all_commands(&self) -> Vec<modules::Command> {
+        const BUILT_IN: [modules::Command; 1] = [modules::Command {
+            name: "maintenance",
+            about: "Turn maintenance mode on or off: maintenance on|off|status",
+            run: maintenance::command,
+        }];
         let mut all: Vec<modules::Command> = Vec::new();
         for command in self
             .commands
             .iter()
             .chain(self.modules.iter().flat_map(|m| &m.commands))
+            .chain(BUILT_IN.iter())
         {
             if !all.iter().any(|c| c.name == command.name) {
                 all.push(*command);
@@ -1029,11 +1042,17 @@ impl FrameworkApp {
 
         let module_crons: Vec<modules::ModuleCronFn> =
             self.modules.iter().filter_map(|m| m.cronjobs).collect();
-        start_cron_scheduler(self.cronjobs_fn.take(), module_crons, &cfg.database_url).await;
+        let cronjobs_fn = self.cronjobs_fn.take();
+        let database_url = cfg.database_url.clone();
 
         let stack = self
             .into_stack(cfg, db_pool, TemplateMode::Lenient)
             .unwrap_or_else(|err| panic!("{err}"));
+
+        // Jobs skip their runs while maintenance mode is on (see
+        // `maintenance`), reading the same switch the requests do.
+        maintenance::gate_cron_jobs(stack.maintenance.clone());
+        start_cron_scheduler(cronjobs_fn, module_crons, &database_url).await;
         info!(
             "Theme: {}",
             stack
@@ -1261,6 +1280,7 @@ impl FrameworkApp {
 
         Ok(AppStack {
             tera,
+            maintenance: web::Data::new(maintenance::Maintenance::new(db.clone())),
             db,
             env: cfg.env,
             context_injector,
@@ -1294,6 +1314,8 @@ pub(crate) enum TemplateMode {
 pub(crate) struct AppStack {
     tera: Tera,
     db: SqlitePool,
+    /// The maintenance switch, shared by every worker so its cache is too.
+    maintenance: web::Data<maintenance::Maintenance>,
     env: Env,
     cfg: std::sync::Arc<config::Config>,
     context_injector: Option<std::sync::Arc<ContextInjectorFn>>,
@@ -1366,11 +1388,17 @@ impl AppStack {
         let request_selector = locale_selector.clone();
         let request_known_langs = self.known_langs.clone();
         let config_installs = self.config_installs.clone();
+        let has_users = self.user_reader.0.is_some();
         let mut app = App::new()
             .app_data(self.page_contexts.clone())
             .app_data(self.user_reader)
             .app_data(self.enabled_modules.clone())
+            .app_data(self.maintenance.clone())
             .app_data(web::Data::new(self.app_data()))
+            // Maintenance mode (see `maintenance`). Innermost, so it sees the
+            // path normalized and without a language prefix, and its page
+            // still gets the CSP nonce, compression and the request span.
+            .wrap(actix_web::middleware::from_fn(maintenance::middleware))
             // Resolve the request language (and in Path mode strip a
             // /{lang} prefix) before any routing happens.
             .wrap_fn(move |mut req, srv| {
@@ -1454,6 +1482,13 @@ impl AppStack {
         if let Some(ref configure_fn) = configure_fn {
             let cf = configure_fn.clone();
             app = app.configure(move |cfg| (cf)(cfg));
+        }
+
+        // The admin settings page (see `settings`), after the app's routes
+        // so an app can replace it. It needs the signed-in user, which needs
+        // the app's role type (`FrameworkApp::models`).
+        if has_users {
+            app = app.configure(settings::routes);
         }
 
         // API documentation, after the app's routes so an app can supply
@@ -1600,6 +1635,10 @@ async fn init_db(
         }
         conn.close().await.ok();
     }
+
+    settings::ensure_table(&db_pool)
+        .await
+        .expect("Failed to create the fse_settings table");
 
     Ok(db_pool)
 }

@@ -623,7 +623,11 @@ email templates, `cron` jobs (`.cronjobs(...)`), `uploads`, `qr`, `pdf`
 (feature), `forms` (`empty_as_none`, `parse_decimal`), `text` (`slugify`,
 `strip_urls`), Tera filters `date`/`datetime`/`time`/`number`/`currency`,
 CORS (`CORS_ALLOWED_ORIGINS`), OpenAPI + `/api/docs` (`.api_docs(...)`),
-`/healthz` + `/readyz` + `--healthcheck`, tracing/OTLP/Sentry via env vars.
+`/healthz` + `/readyz` + `--healthcheck`, tracing/OTLP/Sentry via env vars,
+`/admin/settings` (`admin_settings.read`/`.write`) with maintenance mode
+(also `./app maintenance on|off|status`: visitors get a 503 page, writes and
+cron jobs stop, admins keep everything; turn it on before the
+pre-deployment backup).
 
 Environment (`.env`): `ENV`, `DATABASE_URL`, `DOMAIN`, `PROTOCOL`, `PORT`,
 `JWT_SECRET` (≥ 32 chars), optional `SMTP_HOST`/`SMTP_USER`/`SMTP_PASS`,

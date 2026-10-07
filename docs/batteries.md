@@ -219,6 +219,32 @@ It checks for *any* existing admin, not for this email: the question is "can
 somebody administer this app", and re-running with a different address must not
 quietly mint a second superuser. Safe to leave set permanently.
 
+## Admin settings and maintenance mode
+
+`/admin/settings` (needs `admin_settings.read`; changing anything needs
+`admin_settings.write`, which admins hold through `all`) is the page for
+switches that belong to whoever operates the app. They are stored in the
+framework's own `fse_settings` key/value table (`settings::get`/`set`),
+created at boot beside the app's tables and never part of its migrations.
+Apps and modules add sections through the `admin-settings-sections` slot and
+`page_context("admin/settings", ...)`.
+
+The first switch is maintenance mode, for deployments:
+
+1. turn it on (the page, or `./app maintenance on`),
+2. take the backup,
+3. deploy, check,
+4. turn it off.
+
+While it is on, visitors get a `503` maintenance page and nothing they do
+can write; cron jobs skip their runs. Users with `admin_settings.write` keep
+the whole app and see a banner. `/login`, `/logout`, `/healthz`, `/readyz`
+and reads of `/api/...`, `/uploads/...` and theme assets stay open, so a
+rolling update's health check passes and an external site reading the API
+keeps working. The switch lives in the database: the new container starts
+in maintenance mode, both containers of a rolling update agree on it (each
+re-reads it at most every 2 seconds), and a restored backup has it on too.
+
 ## Uploads
 
 `uploads::save_upload` has a counterpart now:

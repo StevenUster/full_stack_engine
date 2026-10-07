@@ -1,0 +1,105 @@
+---
+/**
+ * `/admin/settings` (framework `settings` module): operator switches,
+ * maintenance mode first, then the AdminSettingsSections extension point.
+ */
+import { ssr } from "fse-ssr/ssr";
+import Layout from "../../layouts/Layout.astro";
+import Card from "../../components/Card.astro";
+import Header from "../../components/Header.astro";
+import Modal from "../../components/Modal.astro";
+import AdminSettingsSections from "../../components/AdminSettingsSections.astro";
+import type { AdminSettingsPage } from "../../types/pages";
+
+const { t, lang_prefix, maintenance_enabled, can_write } =
+  ssr<AdminSettingsPage & { lang_prefix: string }>();
+---
+
+<Layout title={t.nav.admin_settings}>
+  <main class="max-w-2xl mx-auto">
+    <Header>{t.nav.admin_settings}</Header>
+
+    <Card>
+      <div class="flex flex-col divide-y divide-secondary-100">
+
+        <!-- Maintenance mode -->
+        <div class="py-6 first:pt-0 last:pb-0">
+          <div class="flex items-start justify-between flex-wrap gap-3">
+            <div class="flex-1 min-w-60">
+              <div class="flex items-center gap-2">
+                <h3 class="text-base font-semibold text-secondary-900">
+                  {t.admin_settings.maintenance_title}
+                </h3>
+                {maintenance_enabled && (
+                  <span class="px-2 py-0.5 text-xs font-medium rounded-full bg-amber-50 text-amber-800 border border-amber-200 dark:border-amber-900">
+                    {t.admin_settings.status_on}
+                  </span>
+                )}
+                {!maintenance_enabled && (
+                  <span class="px-2 py-0.5 text-xs font-medium rounded-full bg-secondary-100 text-secondary-600 border border-secondary-200">
+                    {t.admin_settings.status_off}
+                  </span>
+                )}
+              </div>
+              <p class="text-sm text-secondary-500 mt-1">
+                {t.admin_settings.maintenance_desc}
+              </p>
+            </div>
+            {can_write && maintenance_enabled && (
+              <button type="button" class="btn-primary shrink-0" data-open-modal="maintenance-modal">
+                {t.admin_settings.disable}
+              </button>
+            )}
+            {can_write && !maintenance_enabled && (
+              <button type="button" class="btn-danger shrink-0" data-open-modal="maintenance-modal">
+                {t.admin_settings.enable}
+              </button>
+            )}
+          </div>
+        </div>
+
+        <AdminSettingsSections />
+
+      </div>
+    </Card>
+  </main>
+
+  {maintenance_enabled && (
+    <Modal id="maintenance-modal" title={t.admin_settings.disable}>
+      <p class="text-sm text-secondary-600 mb-5">{t.admin_settings.disable_confirm}</p>
+      <form action={`${lang_prefix}/admin/settings/maintenance`} method="POST" data-astro-reload class="flex flex-col gap-2">
+        <input type="hidden" name="enabled" value="0" />
+        <button type="submit" class="w-full btn-primary">{t.admin_settings.disable}</button>
+        <button type="button" class="w-full btn-secondary modal-close-btn" data-modal-id="maintenance-modal">
+          {t.settings.cancel}
+        </button>
+      </form>
+    </Modal>
+  )}
+  {!maintenance_enabled && (
+    <Modal id="maintenance-modal" title={t.admin_settings.enable}>
+      <p class="text-sm text-secondary-600 mb-5">{t.admin_settings.enable_confirm}</p>
+      <form action={`${lang_prefix}/admin/settings/maintenance`} method="POST" data-astro-reload class="flex flex-col gap-2">
+        <input type="hidden" name="enabled" value="1" />
+        <button type="submit" class="w-full btn-danger">{t.admin_settings.enable}</button>
+        <button type="button" class="w-full btn-secondary modal-close-btn" data-modal-id="maintenance-modal">
+          {t.settings.cancel}
+        </button>
+      </form>
+    </Modal>
+  )}
+
+  <script>
+    document.addEventListener("astro:page-load", () => {
+      document.querySelectorAll<HTMLElement>("[data-open-modal]").forEach((button) => {
+        if (button.dataset.bound) return;
+        button.dataset.bound = "1";
+        button.addEventListener("click", () => {
+          const id = button.dataset.openModal;
+          const modal = id ? (document.getElementById(id) as HTMLDialogElement | null) : null;
+          if (modal && !modal.open) modal.showModal();
+        });
+      });
+    });
+  </script>
+</Layout>

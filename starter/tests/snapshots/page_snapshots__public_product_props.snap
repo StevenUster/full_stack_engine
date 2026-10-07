@@ -122,6 +122,17 @@ expression: "serde_json::to_string_pretty(&props).unwrap()"
     "status": "published"
   },
   "t": {
+    "admin_settings": {
+      "banner": "Maintenance mode is on: only administrators have access.",
+      "disable": "Turn off maintenance mode",
+      "disable_confirm": "The app is open to everyone again and scheduled jobs resume.",
+      "enable": "Turn on maintenance mode",
+      "enable_confirm": "Everyone except administrators loses access until you turn it off. Unsaved input is lost.",
+      "maintenance_desc": "Only administrators can use the app while it is on: others see a maintenance page, sign-in, the public API and health checks keep working, scheduled jobs pause. Turn it on before the backup for a deployment.",
+      "maintenance_title": "Maintenance mode",
+      "status_off": "Off",
+      "status_on": "On"
+    },
     "common": {
       "arrow_icon": "Arrow Icon",
       "arrow_icon_desc": "Arrow icon of the select list",
@@ -201,6 +212,11 @@ expression: "serde_json::to_string_pretty(&props).unwrap()"
       "register": "Register",
       "submit": "Log in",
       "title": "Login"
+    },
+    "maintenance": {
+      "admin_login": "Administrator sign-in",
+      "heading": "We'll be right back",
+      "text": "This site is being updated. Please try again in a few minutes."
     },
     "messages": {
       "email_confirmed": "Email successfully confirmed. You can now log in.",
@@ -288,6 +304,7 @@ expression: "serde_json::to_string_pretty(&props).unwrap()"
       "empty": "No orders placed yet."
     },
     "nav": {
+      "admin_settings": "Admin settings",
       "dark_mode": "Dark mode",
       "home": "Home",
       "light_mode": "Light mode",

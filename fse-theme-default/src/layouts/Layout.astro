@@ -12,6 +12,7 @@ import type { SsrValue } from "fse-ssr/ssr";
 import Head from "../components/Head.astro";
 import Logo from "../components/Logo.astro";
 import Sidebar from "../components/Sidebar.astro";
+import type { ShellContext } from "../types";
 
 interface Props {
   title: string | SsrValue<string>;
@@ -19,7 +20,7 @@ interface Props {
 }
 
 const { title, sidebar = true } = Astro.props;
-const { lang } = ssr();
+const { t, lang, lang_prefix, user, maintenance_mode } = ssr<ShellContext>();
 ---
 
 <!doctype html>
@@ -54,6 +55,16 @@ const { lang } = ssr();
     </script>
   </head>
   <body class="bg-secondary-50 text-secondary-900">
+    {maintenance_mode && (
+      <div role="status" class="relative z-50 flex flex-wrap items-center justify-center gap-x-3 gap-y-1 px-4 py-2 text-sm font-medium text-amber-900 bg-amber-50 border-b border-amber-200 dark:border-amber-900">
+        <span>{t.admin_settings.banner}</span>
+        {user && user.can_admin_settings && (
+          <a href={`${lang_prefix}/admin/settings`} class="underline underline-offset-4 hover:text-amber-700">
+            {t.nav.admin_settings}
+          </a>
+        )}
+      </div>
+    )}
     <div class="relative flex min-h-screen">
       {sidebar && <Sidebar />}
       <div

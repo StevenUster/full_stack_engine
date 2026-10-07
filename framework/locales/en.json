@@ -193,12 +193,29 @@
     "logout": "Logout",
     "login": "Login",
     "dark_mode": "Dark mode",
-    "light_mode": "Light mode"
+    "light_mode": "Light mode",
+    "admin_settings": "Admin settings"
   },
   "dashboard": {
     "signed_out": "Sign in to manage your data.",
     "manage": "Manage entries"
   },
   "models": {},
-  "roles": {}
+  "roles": {},
+  "admin_settings": {
+    "maintenance_title": "Maintenance mode",
+    "maintenance_desc": "Only administrators can use the app while it is on: others see a maintenance page, sign-in, the public API and health checks keep working, scheduled jobs pause. Turn it on before the backup for a deployment.",
+    "status_on": "On",
+    "status_off": "Off",
+    "enable": "Turn on maintenance mode",
+    "disable": "Turn off maintenance mode",
+    "enable_confirm": "Everyone except administrators loses access until you turn it off. Unsaved input is lost.",
+    "disable_confirm": "The app is open to everyone again and scheduled jobs resume.",
+    "banner": "Maintenance mode is on: only administrators have access."
+  },
+  "maintenance": {
+    "heading": "We'll be right back",
+    "text": "This site is being updated. Please try again in a few minutes.",
+    "admin_login": "Administrator sign-in"
+  }
 }

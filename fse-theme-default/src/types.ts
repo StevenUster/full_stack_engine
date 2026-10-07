@@ -179,6 +179,8 @@ export interface SessionUser {
   role: string;
   is_admin: boolean;
   can_read_users: boolean;
+  /** Holds `admin_settings.read`: may open `/admin/settings`. */
+  can_admin_settings: boolean;
 }
 
 /** Context keys every page receives, whatever renders it. */
@@ -187,4 +189,7 @@ export interface ShellContext {
   nav_groups: NavGroup[];
   user?: SessionUser;
   lang_prefix: string;
+  /** Present (true) only while maintenance mode is on — on pages an
+   * admin sees, and on the login page. */
+  maintenance_mode?: boolean;
 }

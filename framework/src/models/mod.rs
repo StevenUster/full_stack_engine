@@ -42,8 +42,8 @@ pub use routes::{RouteInfo, RouteKind, mount_all, route_table};
 ///   (`module` and `label` null), then one group per enabled module in
 ///   `fse.toml` order, labelled `t.modules.<package>.title` (else the
 ///   module's name made readable). Groups without entries are left out.
-/// - `user`: `{ "id", "role", "is_admin", "can_read_users" }` when signed in
-///   (absent otherwise).
+/// - `user`: `{ "id", "role", "is_admin", "can_read_users",
+///   "can_admin_settings" }` when signed in (absent otherwise).
 ///
 /// Only the token is checked here (no database round trip) — it decides
 /// what links to show, never what a request may do; every generated
@@ -72,6 +72,7 @@ pub fn inject_nav<R: crate::structs::Role>(
                 "role": claims.role.as_str(),
                 "is_admin": claims.role.is_admin(),
                 "can_read_users": claims.role.has_permission("users.read"),
+                "can_admin_settings": claims.role.has_permission(crate::settings::READ_PERMISSION),
             }),
         );
     }

@@ -193,12 +193,29 @@
     "logout": "Abmelden",
     "login": "Anmelden",
     "dark_mode": "Dunkler Modus",
-    "light_mode": "Heller Modus"
+    "light_mode": "Heller Modus",
+    "admin_settings": "Administration"
   },
   "dashboard": {
     "signed_out": "Melde dich an, um deine Daten zu verwalten.",
     "manage": "Einträge verwalten"
   },
   "models": {},
-  "roles": {}
+  "roles": {},
+  "admin_settings": {
+    "maintenance_title": "Wartungsmodus",
+    "maintenance_desc": "Solange er aktiv ist, können nur Administratoren die App nutzen: Alle anderen sehen eine Wartungsseite, Anmeldung, öffentliche API und Health-Checks funktionieren weiter, geplante Jobs pausieren. Vor dem Backup für ein Deployment aktivieren.",
+    "status_on": "Aktiv",
+    "status_off": "Inaktiv",
+    "enable": "Wartungsmodus aktivieren",
+    "disable": "Wartungsmodus beenden",
+    "enable_confirm": "Alle außer Administratoren verlieren den Zugriff, bis du ihn beendest. Ungespeicherte Eingaben gehen verloren.",
+    "disable_confirm": "Die App ist wieder für alle erreichbar und geplante Jobs laufen wieder.",
+    "banner": "Der Wartungsmodus ist aktiv: Nur Administratoren haben Zugriff."
+  },
+  "maintenance": {
+    "heading": "Wir sind gleich zurück",
+    "text": "Die Seite wird gerade aktualisiert. Bitte versuche es in ein paar Minuten erneut.",
+    "admin_login": "Anmeldung für Administratoren"
+  }
 }
