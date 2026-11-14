@@ -477,15 +477,24 @@ impl ThemeStack {
     /// Loads [`ThemeStack::template_sources`] into `tera`. A template that
     /// fails to parse (or extends a template that doesn't exist) is reported
     /// through `on_error` and left out; everything else still loads.
+    ///
+    /// Every source is first passed through
+    /// [`crate::stamp_template_scripts`]: the theme's own `<script>` tags are
+    /// marked here, before any context is rendered into them, so only they
+    /// are given the request's CSP nonce.
     pub fn load_into(&self, tera: &mut Tera, on_error: &mut dyn FnMut(&str, tera::Error)) {
-        let sources = self.template_sources();
+        let raw = self.template_sources();
+        let sources: BTreeMap<&String, std::borrow::Cow<'_, str>> = raw
+            .iter()
+            .map(|(name, source)| (name, crate::stamp_template_scripts(source)))
+            .collect();
         for name in sources.keys() {
             debug!("Registering template: {name}");
         }
         // Fast path: one batch, so `extends`/`include` resolve regardless of
         // order.
         if tera
-            .add_raw_templates(sources.iter().map(|(n, s)| (n.as_str(), *s)))
+            .add_raw_templates(sources.iter().map(|(n, s)| (n.as_str(), s.as_ref())))
             .is_ok()
         {
             return;
@@ -501,7 +510,7 @@ impl ThemeStack {
         for (name, source) in &sources {
             match tera::Template::new(name, None, source) {
                 Ok(tpl) => {
-                    parsed.insert(name.as_str(), (*source, tpl.parent));
+                    parsed.insert(name.as_str(), (source.as_ref(), tpl.parent));
                 }
                 Err(err) => on_error(name, err),
             }

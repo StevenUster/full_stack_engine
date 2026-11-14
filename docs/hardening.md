@@ -54,6 +54,21 @@ because a policy naming a nonce and a body carrying a different one is a broken
 page. It applies to every HTML response: rendered pages, the themed error page,
 and anything proxied from a theme dev server.
 
+Which scripts get the nonce is decided on the template *source*, not on the
+rendered page. When the theme's templates are loaded, every `<script>` tag in
+them is marked with a per-process placeholder (`stamp_template_scripts`); the
+middleware replaces only that placeholder with the request's nonce. A
+`<script>` that reaches a page through a context value — a `| safe` of user
+input, HTML built in a handler — carries no placeholder, gets no nonce, and is
+refused by the browser. (Stamping the rendered output instead, as the framework
+once did, gave an injected script the nonce as readily as the theme's own, and
+the policy stopped nothing.) The placeholder never leaves the server: every
+HTML response has it replaced, and renders without a request (`render_email`,
+PDFs) strip it. A template added to `AppData::tera` by hand must go through
+`stamp_template_scripts` for its scripts to run. JSON data blocks
+(`type="application/json"`, including the page-props tag) are left unmarked —
+they never execute.
+
 - `style-src` keeps `'unsafe-inline'`. A nonce cannot cover `style="..."`
   attributes (those are `style-src-attr`), and Astro and Tailwind both emit them.
 - Development keeps `'unsafe-inline'` and `'unsafe-eval'`: HMR needs both, and
@@ -61,8 +76,10 @@ and anything proxied from a theme dev server.
 - A handler that sets its own policy is never overwritten — the uploads mount
   serves user files under `sandbox`, and replacing that would be stored XSS.
 
-`tests/hardening_http.rs` asserts the policy and the body agree, that nonces are
-never reused, and that the uploads policy survives.
+`tests/hardening_http.rs` asserts the policy and the body agree, that an
+injected script gets no nonce, that nonces are never reused, and that the
+uploads policy survives; `tests/csp_templates_http.rs` checks the same through
+the production stack with a real theme and a rendered email.
 
 ## Configuration
 

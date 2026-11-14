@@ -423,6 +423,15 @@ Rules:
 - **Database access only through the ORM**: `find!`, `find_one!`,
   `find_page!`, `count!`, `insert!`, `update!`, `delete_rows!`, `X::fetch`,
   `X::find().filter(...)`. Never raw SQL, never `format!` into a query.
+- **Deleting a model's row: `delete_as::<X>(&data.db, &current, id)`**, with
+  `current = CurrentUser::from_claims(&user.claims)`. It runs what the
+  generated delete route runs — `{base}.read`/`.write`, scope/owner/parent,
+  `can_delete`, `before_delete`, `after_delete`, the `RowDeleted` event — so
+  a lock or cleanup declared on the model holds here too. `X::delete` /
+  `delete_rows!` skip all of that; use them only on rows the model's rules
+  don't cover (a join table's own cleanup inside a hook).
+- Email addresses a person typed: `text::normalize_email` before storing or
+  looking one up (the auth module stores them in that form).
 - Errors: return `AppError` / `?`; wrap foreign errors with
   `.context("what failed")`. Never `unwrap()` on input.
 - Sessions: set the auth cookie only via `auth::session_cookie(&data, id, &role)`
@@ -539,7 +548,9 @@ you hit one:
   (`form_errors`, `model_ui`) need a cast:
   `(t as unknown as { form_errors: Record<string, SsrValue<string>> }).form_errors`.
 - Never add inline event handlers (`onclick=`): the CSP nonce can't cover
-  them. Use `<script>` blocks (bundled, nonce-stamped).
+  them. Use `<script>` blocks (bundled, nonce-stamped). Only `<script>` tags
+  written in the template get the nonce; one that arrives through a context
+  value (`| safe`) is refused in production.
 - Everything in a page's context ships to the browser as JSON
   (`__fse-props__`): don't put secrets or bulk data in it.
 - Attribute values are escaped (`/` → `&#x2F;`) — assert on fragments in tests.
@@ -602,7 +613,8 @@ Guaranteed by default:
 You must not:
 - write raw SQL, or build queries/HTML/URLs by string concatenation;
 - skip `require_permission` / ownership in a hand-written handler;
-- re-implement CRUD in `services/` (you lose every guarantee above);
+- re-implement CRUD in `services/` (you lose every guarantee above) — to
+  delete a model's row from a service, use `delete_as`;
 - render user input with `| safe`, or put it in `href` unless validated
   (`#[ui(url)]`);
 - set cookies, sessions or roles by hand;
@@ -621,7 +633,7 @@ user admin, first admin from `ADMIN_EMAIL`/`ADMIN_PASSWORD`), i18n
 (`Hardcoded`/`Domain`/`Path` language modes), `send_mail` +
 email templates, `cron` jobs (`.cronjobs(...)`), `uploads`, `qr`, `pdf`
 (feature), `forms` (`empty_as_none`, `parse_decimal`), `text` (`slugify`,
-`strip_urls`), Tera filters `date`/`datetime`/`time`/`number`/`currency`,
+`strip_urls`, `normalize_email`), Tera filters `date`/`datetime`/`time`/`number`/`currency`,
 CORS (`CORS_ALLOWED_ORIGINS`), OpenAPI + `/api/docs` (`.api_docs(...)`),
 `/healthz` + `/readyz` + `--healthcheck`, tracing/OTLP/Sentry via env vars,
 `/admin/settings` (`admin_settings.read`/`.write`) with maintenance mode

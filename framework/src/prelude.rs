@@ -33,6 +33,10 @@ pub use full_stack_engine_macros::model;
 pub use crate::models::{
     ActionCx, Cond, CurrentUser, Db, FieldError, FormData, FormErrors, ModelHooks, SaveCx,
 };
+// A hand-written service deletes a model's row through the model's own rules:
+// `delete_as::<Registration>(&db, &user, id)` — permission, scope, the delete
+// hooks and the `RowDeleted` event, as on the generated route.
+pub use crate::models::delete_as;
 // What a module crate's `pub fn module()` returns, and what its commands get.
 pub use crate::modules::{CommandCtx, ModuleDef};
 // Events between modules: `emit(&db, &MyEvent { .. })`, `#[on_event]`.

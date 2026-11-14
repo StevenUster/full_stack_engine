@@ -547,6 +547,51 @@ pub fn model_by_struct(name: &str) -> Option<&'static ModelMeta> {
         .find(|m| m.table.struct_name == name)
 }
 
+/// Implemented by `#[model]` for every model struct (not for `link` join
+/// tables, which have no row pages of their own): ties the Rust type to the
+/// table it is registered under, so code that holds the *type* can reach its
+/// [`ModelMeta`] — see [`delete_as`].
+pub trait Model: ModelHooks {
+    /// The model's SQL table, the same value as the struct's own `TABLE`.
+    const TABLE: &'static str;
+}
+
+/// Deletes row `id` of model `M` as `user`, exactly as the model's generated
+/// delete route would.
+///
+/// A hand-written service that deletes a model's row with `M::delete` or
+/// `delete_rows!` skips everything the model declares about deleting: the
+/// role's permission, the `owner`/`scope`/parent visibility, `can_delete`
+/// (a row locked once completed, paid or received), `before_delete` (files
+/// and dependent rows cleaned up first) and `after_delete`, and the
+/// [`RowDeleted`](crate::events::RowDeleted) event other modules listen to.
+/// This runs all of them, in that order, through the same code the generated
+/// route uses — so a rule written once on the model holds on every path.
+///
+/// The user is the one the request is for: in a handler,
+/// `CurrentUser::from_claims(&user.claims)` of its `AuthUser`.
+///
+/// # Errors
+///
+/// - [`AppError::NoAuth`] when the role lacks the model's `{base}.read` or
+///   `{base}.write`, or [`ModelHooks::can_delete`] refuses (the row is kept);
+/// - [`AppError::NotFound`] when there is no such row in the user's scope —
+///   the same answer the route gives, so a service cannot be used to probe
+///   for rows the user may not see;
+/// - whatever `before_delete`, `after_delete` or an event listener returns,
+///   and database errors.
+pub async fn delete_as<M: Model>(db: &Db, user: &CurrentUser, id: i64) -> AppResult<()> {
+    let meta = model(M::TABLE).ok_or_else(|| {
+        AppError::Internal(format!("`{}` is not a registered #[model]", M::TABLE))
+    })?;
+    for permission in [meta.read_permission(), meta.write_permission()] {
+        if !user.has_permission(&permission) {
+            return Err(AppError::NoAuth);
+        }
+    }
+    meta.resource.delete(db, Access::user(user), id).await
+}
+
 /// Whether `user` may point a foreign key at row `id` of `target` (a struct
 /// name): the user needs `<target>.read` and the row must be inside the
 /// target's scope for them. A target that isn't a `#[model]` is accepted —

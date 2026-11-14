@@ -379,7 +379,9 @@ impl AppData {
                 }
             };
             let mut tera = self.tera.clone();
-            if let Err(err) = tera.add_raw_template(template_name, &html) {
+            // Marked like the built templates, so the dev page's scripts are
+            // the same ones the production page would give a nonce.
+            if let Err(err) = tera.add_raw_template(template_name, &stamp_template_scripts(&html)) {
                 error!("Dev template {template_name} from {server} is invalid: {err}");
                 return None;
             }
@@ -407,10 +409,14 @@ impl AppData {
             Some(tera) => tera.render(template_name, &context),
             None => self.tera.render(template_name, &context),
         };
-        rendered.map_err(|source| RenderError::Template {
-            template: template_name.to_string(),
-            source,
-        })
+        // No request, so no nonce to fill in — and the script placeholder of
+        // the theme's templates must not leave the server in a mail or PDF.
+        rendered
+            .map(strip_template_nonces)
+            .map_err(|source| RenderError::Template {
+                template: template_name.to_string(),
+                source,
+            })
     }
 }
 
@@ -1784,8 +1790,9 @@ fn security_headers() -> DefaultHeaders {
         .add(("Referrer-Policy", "strict-origin-when-cross-origin"))
 }
 
-/// A per-request script nonce, put in the request's extensions so the renderer
-/// can stamp it onto every `<script>` tag of the page it is about to return.
+/// A per-request script nonce, put in the request's extensions. The response
+/// pipeline writes it into the theme's own `<script>` tags (see
+/// [`stamp_template_scripts`]) and names it in the policy header.
 #[derive(Clone)]
 pub struct ScriptNonce(pub String);
 
@@ -1816,8 +1823,9 @@ impl ScriptNonce {
 /// In production `script-src` names the request's nonce instead of allowing
 /// `'unsafe-inline'`, which is the difference between "an injected `<script>`
 /// runs" and "an injected `<script>` is refused by the browser". Astro's
-/// inline hydration scripts keep working because the renderer stamps the same
-/// nonce onto each of them (see [`inject_script_nonce`]).
+/// inline hydration scripts keep working because the theme's templates carry
+/// the nonce on each of them (see [`stamp_template_scripts`]); markup that
+/// arrives through a context value never does.
 ///
 /// `style-src` keeps `'unsafe-inline'`. A nonce cannot cover `style="..."`
 /// attributes — those are governed by `style-src-attr` — and Astro and Tailwind
@@ -1856,14 +1864,21 @@ fn content_security_policy(env: Env, nonce: &ScriptNonce) -> String {
     }
 }
 
-/// Attaches the request's Content-Security-Policy and, for HTML, stamps the
-/// nonce onto every `<script>` tag in the body.
+/// Attaches the request's Content-Security-Policy and, for HTML, fills the
+/// request's nonce into the theme's `<script>` tags.
 ///
 /// One interception point for both halves of the same mechanism: a policy
 /// naming a nonce and a body carrying it must never disagree, and doing it here
 /// covers every HTML response — rendered pages, the themed error page, and
 /// pages proxied from a theme dev server — without the renderer or any handler
 /// knowing about CSP.
+///
+/// The body is *not* scanned for `<script` tags to stamp. Which tags deserve
+/// the nonce was decided when the templates were loaded
+/// ([`stamp_template_scripts`]): those tags carry a per-process placeholder,
+/// and only the placeholder is replaced here. A `<script>` that reached the
+/// page through a context value — a `| safe` of user input, HTML built in a
+/// handler — has no placeholder, gets no nonce, and is refused.
 #[doc(hidden)]
 pub async fn apply_csp<B>(
     env: Env,
@@ -1905,10 +1920,10 @@ where
     })?;
 
     let body = match std::str::from_utf8(&bytes) {
-        Ok(html) => actix_web::body::BoxBody::new(inject_script_nonce(
-            &inject_client_router_nonce_bridge(html),
-            &nonce,
-        )),
+        Ok(html) => actix_web::body::BoxBody::new(
+            fill_template_nonces(&inject_client_router_nonce_bridge(html, &nonce), &nonce)
+                .into_owned(),
+        ),
         // Content-Type said HTML but the bytes are not UTF-8: pass them through
         // untouched rather than mangle them.
         Err(_) => actix_web::body::BoxBody::new(bytes),
@@ -1924,44 +1939,129 @@ where
     Ok(ServiceResponse::new(req, res.set_body(body)))
 }
 
-/// Adds `nonce="..."` to every `<script` opening tag that lacks one.
+/// The placeholder the theme's own `<script>` tags carry between template
+/// loading and the response: `fse-csp-` and 128 random bits, drawn once per
+/// process.
 ///
-/// Run over the rendered HTML, so a theme's inline hydration scripts satisfy a
-/// nonce-based `script-src` without the theme knowing anything about CSP.
-/// Tags that already carry a nonce are left alone, and `<script` appearing in
-/// text is not matched because the following byte must be `>` or whitespace.
+/// It is a secret in the same sense the nonce is: it never leaves the server
+/// ([`apply_csp`] replaces it in every HTML response, renders without a
+/// request strip it), so markup injected into a page cannot name it — and
+/// a tag that does not name it is never given the request's nonce.
+fn template_nonce_token() -> &'static str {
+    static TOKEN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    TOKEN.get_or_init(|| format!("fse-csp-{}", ScriptNonce::generate().0))
+}
+
+/// The attribute [`stamp_template_scripts`] adds: ` nonce="<placeholder>"`.
+fn template_nonce_attribute() -> &'static str {
+    static ATTRIBUTE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    ATTRIBUTE.get_or_init(|| format!(" nonce=\"{}\"", template_nonce_token()))
+}
+
+/// Marks every `<script>` tag of a template's *source* as the theme's own, so
+/// it is given the request's nonce when the page is served.
 ///
-/// Note the policy keeps `'self'`, so `<script src="/_astro/...">` is allowed
-/// with or without the nonce; this exists for the *inline* ones.
-fn inject_script_nonce(html: &str, nonce: &ScriptNonce) -> String {
-    const TAG: &str = "<script";
-    if !html.contains(TAG) {
-        return html.to_string();
+/// The framework does this to every theme template as it loads them
+/// (`ThemeStack::load_into`), which is the point: the decision "this script
+/// may run" is made on the source the theme author wrote, before any context
+/// value is rendered into it. Stamping the rendered output instead would hand
+/// the nonce to a `<script>` injected through a `| safe` value as readily as
+/// to the theme's hydration script — the policy would then stop nothing.
+/// Call it yourself only for a template you add to [`AppData::tera`] by hand.
+///
+/// Each `<script` opening tag (followed by `>` or whitespace — `<scripting>`
+/// is not one) gets ` nonce="<placeholder>"`, which [`apply_csp`] replaces
+/// with the request's nonce. Left alone:
+/// - tags that already declare a `nonce`;
+/// - JSON data blocks (`type="application/json"`, `application/ld+json`):
+///   they never execute, and the page-props placeholder is matched verbatim
+///   when it is filled;
+/// - anything inside a Tera `{{ }}`, `{% %}` or `{# #}`, where an inserted
+///   `"` would break the expression.
+///
+/// The policy keeps `'self'`, so `<script src="/_astro/...">` loads with or
+/// without the nonce; this exists for the *inline* ones.
+#[must_use]
+pub fn stamp_template_scripts(source: &str) -> std::borrow::Cow<'_, str> {
+    const TAG: &[u8] = b"<script";
+    if !source.contains("<script") {
+        return std::borrow::Cow::Borrowed(source);
     }
-    let attribute = format!(" nonce=\"{}\"", nonce.0);
-    let mut out = String::with_capacity(html.len() + 64);
-    let mut rest = html;
-    while let Some(at) = rest.find(TAG) {
-        let after_tag = at + TAG.len();
-        // `<scripting>` or `<scriptfoo` is not a script tag.
-        let boundary_ok = rest[after_tag..]
-            .chars()
-            .next()
-            .is_some_and(|c| c == '>' || c.is_whitespace());
-        out.push_str(&rest[..after_tag]);
-        if boundary_ok {
-            // Don't double-stamp a tag that already declares one.
-            let tag_end = rest[after_tag..]
-                .find('>')
-                .map_or(rest.len(), |i| after_tag + i);
-            if !rest[after_tag..tag_end].contains("nonce=") {
-                out.push_str(&attribute);
-            }
+    let bytes = source.as_bytes();
+    let mut out = String::with_capacity(source.len() + 128);
+    // Everything before `copied` is already in `out`. Every index below sits
+    // on an ASCII byte (`<`, `{` or the byte after a delimiter), so slicing
+    // there never splits a UTF-8 character.
+    let mut copied = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        let rest = &bytes[i..];
+        let tera_close: Option<&[u8]> = if rest.starts_with(b"{{") {
+            Some(b"}}")
+        } else if rest.starts_with(b"{%") {
+            Some(b"%}")
+        } else if rest.starts_with(b"{#") {
+            Some(b"#}")
+        } else {
+            None
+        };
+        if let Some(close) = tera_close {
+            // Skip the whole Tera tag; an unclosed one runs to the end (Tera
+            // rejects that template anyway).
+            i = find_bytes(&bytes[i + 2..], close).map_or(bytes.len(), |at| i + 2 + at + 2);
+            continue;
         }
-        rest = &rest[after_tag..];
+        if rest.starts_with(TAG) {
+            let after_tag = i + TAG.len();
+            let boundary_ok = bytes
+                .get(after_tag)
+                .is_some_and(|b| *b == b'>' || b.is_ascii_whitespace());
+            if boundary_ok {
+                let tag_end = find_bytes(&bytes[after_tag..], b">")
+                    .map_or(bytes.len(), |at| after_tag + at);
+                let tag = &source[after_tag..tag_end];
+                let is_data_block =
+                    tag.contains("application/json") || tag.contains("application/ld+json");
+                if !tag.contains("nonce=") && !is_data_block {
+                    out.push_str(&source[copied..after_tag]);
+                    out.push_str(template_nonce_attribute());
+                    copied = after_tag;
+                }
+            }
+            i = after_tag;
+            continue;
+        }
+        i += 1;
     }
-    out.push_str(rest);
-    out
+    out.push_str(&source[copied..]);
+    std::borrow::Cow::Owned(out)
+}
+
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+/// Gives the theme's script tags in a rendered page the request's nonce.
+fn fill_template_nonces<'a>(html: &'a str, nonce: &ScriptNonce) -> std::borrow::Cow<'a, str> {
+    let token = template_nonce_token();
+    if html.contains(token) {
+        std::borrow::Cow::Owned(html.replace(token, &nonce.0))
+    } else {
+        std::borrow::Cow::Borrowed(html)
+    }
+}
+
+/// Removes the placeholder from HTML rendered without a request (emails,
+/// PDFs): there is no nonce to fill in, and the placeholder must not leave
+/// the server.
+pub(crate) fn strip_template_nonces(html: String) -> String {
+    let token = template_nonce_token();
+    if html.contains(token) {
+        html.replace(template_nonce_attribute(), "")
+            .replace(token, "")
+    } else {
+        html
+    }
 }
 
 /// Keeps Astro's `<ClientRouter />` working under a per-request nonce.
@@ -1991,11 +2091,15 @@ fn inject_script_nonce(html: &str, nonce: &ScriptNonce) -> String {
 /// waits on it instead, and the module map makes loading it again a no-op.
 ///
 /// Added only to pages that render the router (it emits the
-/// `astro-view-transitions-enabled` meta tag), right after that tag. It gets
-/// the request's nonce from [`inject_script_nonce`] like any other script.
-fn inject_client_router_nonce_bridge(html: &str) -> std::borrow::Cow<'_, str> {
+/// `astro-view-transitions-enabled` meta tag), right after that tag. It is
+/// the framework's own script, so it is written with the request's nonce
+/// directly.
+fn inject_client_router_nonce_bridge<'a>(
+    html: &'a str,
+    nonce: &ScriptNonce,
+) -> std::borrow::Cow<'a, str> {
     const MARKER: &str = r#"name="astro-view-transitions-enabled""#;
-    const BRIDGE: &str = "<script>(function(){var n=document.currentScript.nonce;\
+    const BRIDGE: &str = "(function(){var n=document.currentScript.nonce;\
 if(!n||window.__fseNonceBridge)return;window.__fseNonceBridge=1;\
 document.addEventListener(\"astro:after-swap\",function(){var last=null;\
 document.querySelectorAll(\"script:not([data-astro-exec])\").forEach(function(s){\
@@ -2010,8 +2114,11 @@ w.type=\"module\";w.src=m.getAttribute(\"src\");document.body.appendChild(w)}})}
     let Some(tag_end) = html[at..].find('>').map(|i| at + i + 1) else {
         return std::borrow::Cow::Borrowed(html);
     };
-    let mut out = String::with_capacity(html.len() + BRIDGE.len());
+    let mut out = String::with_capacity(html.len() + BRIDGE.len() + 64);
     out.push_str(&html[..tag_end]);
+    out.push_str("<script nonce=\"");
+    out.push_str(&nonce.0);
+    out.push_str("\">");
     out.push_str(BRIDGE);
     out.push_str(&html[tag_end..]);
     std::borrow::Cow::Owned(out)
@@ -2424,30 +2531,56 @@ mod tests {
         assert!(serve_asset(&stack, "theme.json", "GET").is_err());
     }
 
+    /// A template source after stamping, rendered and served with `nonce`.
+    fn served(source: &str, nonce: &ScriptNonce) -> String {
+        fill_template_nonces(&stamp_template_scripts(source), nonce).into_owned()
+    }
+
     #[test]
-    fn script_nonce_is_stamped_on_inline_scripts_only_once() {
+    fn template_scripts_get_the_request_nonce_once() {
         let nonce = ScriptNonce("abc123".to_string());
         // Bare inline script.
         assert_eq!(
-            inject_script_nonce("<script>hydrate()</script>", &nonce),
+            served("<script>hydrate()</script>", &nonce),
             r#"<script nonce="abc123">hydrate()</script>"#
         );
         // A tag with attributes keeps them.
         assert_eq!(
-            inject_script_nonce(r#"<script type="module" src="/a.js"></script>"#, &nonce),
+            served(r#"<script type="module" src="/a.js"></script>"#, &nonce),
             r#"<script nonce="abc123" type="module" src="/a.js"></script>"#
         );
         // Several tags all get it.
-        let out = inject_script_nonce("<script>a</script><script>b</script>", &nonce);
+        let out = served("<script>a</script><script>b</script>", &nonce);
         assert_eq!(out.matches(r#"nonce="abc123""#).count(), 2);
+        // Two requests, two nonces, from the same stamped source.
+        let stamped = stamp_template_scripts("<script>a</script>");
+        let other = ScriptNonce("def456".to_string());
+        assert!(fill_template_nonces(&stamped, &other).contains(r#"nonce="def456""#));
     }
 
     #[test]
-    fn client_router_pages_get_the_nonce_bridge_stamped_with_the_nonce() {
+    fn injected_scripts_never_get_the_nonce() {
         let nonce = ScriptNonce("abc123".to_string());
-        let html = r#"<head><meta name="astro-view-transitions-enabled" content="true"><script>a</script></head>"#;
-        let out = inject_script_nonce(&inject_client_router_nonce_bridge(html), &nonce);
-        // Right after the marker, and nonced like every other script.
+        // What a `| safe` of user input puts into a rendered page: it was not
+        // in the template source, so it carries no placeholder to fill.
+        let page = format!(
+            "{}<p><script>alert(1)</script></p>",
+            stamp_template_scripts("<script>hydrate()</script>")
+        );
+        let out = fill_template_nonces(&page, &nonce);
+        assert!(out.contains(r#"<script nonce="abc123">hydrate()</script>"#));
+        assert!(out.contains("<p><script>alert(1)</script></p>"), "{out}");
+        assert!(!out.contains("fse-csp-"), "{out}");
+    }
+
+    #[test]
+    fn client_router_pages_get_the_nonce_bridge_with_the_request_nonce() {
+        let nonce = ScriptNonce("abc123".to_string());
+        let source = r#"<head><meta name="astro-view-transitions-enabled" content="true"><script>a</script></head>"#;
+        let stamped = stamp_template_scripts(source);
+        let out = fill_template_nonces(&inject_client_router_nonce_bridge(&stamped, &nonce), &nonce)
+            .into_owned();
+        // Right after the marker, and nonced like the theme's own scripts.
         assert!(out.contains(
             r#"content="true"><script nonce="abc123">(function(){var n=document.currentScript.nonce;"#
         ));
@@ -2457,27 +2590,50 @@ mod tests {
         // Pages without the router are left exactly as they were.
         let plain = "<head><script>a</script></head>";
         assert!(matches!(
-            inject_client_router_nonce_bridge(plain),
+            inject_client_router_nonce_bridge(plain, &nonce),
             std::borrow::Cow::Borrowed(s) if s == plain
         ));
     }
 
     #[test]
-    fn script_nonce_leaves_non_script_tags_and_existing_nonces_alone() {
-        let nonce = ScriptNonce("abc123".to_string());
+    fn stamping_leaves_non_scripts_data_blocks_tera_and_existing_nonces_alone() {
+        let unchanged = |source: &str| {
+            assert_eq!(stamp_template_scripts(source), source, "{source}");
+        };
         // A tag that merely starts with the same letters is not a script tag.
-        let html = "<scripting>x</scripting>";
-        assert_eq!(inject_script_nonce(html, &nonce), html);
+        unchanged("<scripting>x</scripting>");
         // An already-nonced tag is not stamped twice (which would be invalid
         // HTML and could shadow the real value).
-        let html = r#"<script nonce="other">x</script>"#;
-        assert_eq!(inject_script_nonce(html, &nonce), html);
-        // Nothing to do at all.
-        assert_eq!(inject_script_nonce("<p>hi</p>", &nonce), "<p>hi</p>");
-        // The word in text is not a tag.
-        assert_eq!(
-            inject_script_nonce("use a &lt;script&gt; tag", &nonce),
-            "use a &lt;script&gt; tag"
+        unchanged(r#"<script nonce="other">x</script>"#);
+        // Nothing to do at all, and the word in text is not a tag.
+        unchanged("<p>hi</p>");
+        unchanged("use a &lt;script&gt; tag");
+        // JSON data blocks never run — and the page-props placeholder must
+        // stay byte-for-byte what `inject_page_props` looks for.
+        unchanged(PAGE_PROPS_TAG);
+        unchanged(r#"<script type="application/ld+json">{}</script>"#);
+        // Inside Tera tags an inserted `"` would break the expression.
+        unchanged(r#"{{ "<script>" | safe }}{% if a == "<script>" %}{% endif %}{# <script> #}"#);
+        // …but a real tag after them still counts, with any UTF-8 before it.
+        let out = stamp_template_scripts("{{ x }} – é <script>a</script>");
+        assert!(out.starts_with("{{ x }} – é <script nonce=\"fse-csp-"), "{out}");
+    }
+
+    #[test]
+    fn renders_without_a_request_lose_the_placeholder() {
+        let stamped = stamp_template_scripts("<p>Hi</p><script>a</script>").into_owned();
+        assert!(stamped.contains("fse-csp-"));
+        assert_eq!(strip_template_nonces(stamped), "<p>Hi</p><script>a</script>");
+    }
+
+    #[test]
+    fn page_props_are_still_filled_into_a_stamped_template() {
+        let source = format!("<head>{PAGE_PROPS_TAG}<script>a</script></head>");
+        let html = stamp_template_scripts(&source).into_owned();
+        let out = inject_page_props(html, &serde_json::json!({ "a": 1 }));
+        assert!(
+            out.contains(r#"<script type="application/json" id="__fse-props__">{"a":1}</script>"#),
+            "{out}"
         );
     }
 

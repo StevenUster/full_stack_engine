@@ -100,7 +100,7 @@ pub async fn bootstrap_admin<R: Role>(
     ) else {
         return Ok(());
     };
-    let email = email.trim().to_lowercase();
+    let email = crate::text::normalize_email(&email);
     let Some(admin_role) = R::all().iter().find(|role| role.is_admin()) else {
         tracing::warn!(
             "ADMIN_EMAIL is set but no role reports `is_admin`; skipping admin bootstrap"
@@ -218,12 +218,17 @@ struct AuthRow {
     created_at: chrono::NaiveDateTime,
 }
 
+/// The account for an address a person typed. Normalized here, not by each
+/// caller: addresses are stored in [`crate::text::normalize_email`]'s form,
+/// and the database's `=` is case-sensitive, so a lookup with the address as typed
+/// misses `Anna@…` — a failed login, and a reset request that silently sends
+/// nothing.
 async fn fetch_by_email(db: &sqlx::SqlitePool, email: &str) -> sqlx::Result<Option<AuthRow>> {
     sqlx::query_as::<_, AuthRow>(
         "SELECT id, email, password, role, is_verified, created_at \
          FROM users WHERE email = ?",
     )
-    .bind(email)
+    .bind(crate::text::normalize_email(email))
     .fetch_optional(db)
     .await
 }
@@ -261,7 +266,7 @@ async fn login_submit<R: Role>(
     req: HttpRequest,
     form: web::Form<LoginForm>,
 ) -> AppResult {
-    let user = fetch_by_email(&data.db, form.email.trim()).await?;
+    let user = fetch_by_email(&data.db, &form.email).await?;
 
     let dummy_hash = DUMMY_HASH.get_or_init(|| {
         hash_password("dummy_password_for_timing_safety").unwrap_or_else(|_| {
@@ -355,7 +360,7 @@ impl RegisterForm {
         Self {
             first_name: self.first_name.trim().to_string(),
             last_name: self.last_name.trim().to_string(),
-            email: self.email.trim().to_lowercase(),
+            email: crate::text::normalize_email(&self.email),
             password: self.password.clone(),
             repeat_password: self.repeat_password.clone(),
         }
@@ -585,7 +590,7 @@ async fn forgot_password_submit(
     let success_ctx = json!({"success": "password_reset_sent"});
 
     // Unknown addresses get the exact same response — no enumeration.
-    let Some(user) = fetch_by_email(&data.db, form.email.trim()).await? else {
+    let Some(user) = fetch_by_email(&data.db, &form.email).await? else {
         return Ok(req.render_tpl("forgot-password", &success_ctx).await);
     };
 
@@ -770,7 +775,7 @@ async fn change_email_submit<R: Role>(
     user: AuthUser<R>,
     form: web::Form<ChangeEmailForm>,
 ) -> AppResult {
-    let new_email = form.new_email.trim().to_lowercase();
+    let new_email = crate::text::normalize_email(&form.new_email);
     let user_id = user.claims.sub;
 
     let render_settings = |error_or_success: serde_json::Value| async {

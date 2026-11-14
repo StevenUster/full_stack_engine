@@ -1,5 +1,6 @@
-//! Text transforms every app ends up needing: URL-safe slugs and
-//! link-stripping for public free text.
+//! Text transforms every app ends up needing: URL-safe slugs,
+//! link-stripping for public free text, and the one form email addresses are
+//! stored and looked up in.
 //!
 //! These live in the framework rather than in each app because both were
 //! hand-rolled in application code before, and both are the kind of function
@@ -85,9 +86,29 @@ pub fn strip_urls(text: &str) -> String {
         .to_string()
 }
 
+/// The form an email address is stored and looked up in: trimmed and
+/// lower-cased, so ` Anna@Example.de` and `anna@example.de` are one account.
+///
+/// Every place that takes an address from a person has to agree on this. The
+/// auth module stores addresses in this form at registration, and its login
+/// once looked them up as typed: the database's `=` is case-sensitive, so `Anna@…`
+/// could neither sign in nor reset the password of the account `anna@…`
+/// created. An app that finds or creates users by email (a sign-up, a
+/// donation form) uses this too.
+#[must_use]
+pub fn normalize_email(raw: &str) -> String {
+    raw.trim().to_lowercase()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn emails_are_trimmed_and_lower_cased() {
+        assert_eq!(normalize_email("  Anna@Example.DE \n"), "anna@example.de");
+        assert_eq!(normalize_email("anna@example.de"), "anna@example.de");
+    }
 
     #[test]
     fn slugify_collapses_separators_and_keeps_non_ascii() {

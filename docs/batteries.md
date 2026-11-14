@@ -82,7 +82,13 @@ It rejects `"1,234.50"` rather than guessing: that's ambiguous across locales.
 ```rust
 text::slugify("Charity Run München 2026!")  // "charity-run-münchen-2026"
 text::strip_urls(&comment)                  // moderates links out of public free text
+text::normalize_email(" Anna@Example.DE ")  // "anna@example.de"
 ```
+
+`normalize_email` is the form the auth module stores addresses in and looks
+them up by. An app that finds or creates users by email (a sign-up or
+donation form) uses it too; the database's `=` is case-sensitive, so a lookup
+with the address as typed misses the account.
 
 `slugify` keeps non-ASCII letters. Dropping them silently turns a German or
 Turkish title into an empty slug, and transliteration needs a language to be

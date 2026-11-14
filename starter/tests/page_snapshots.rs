@@ -31,8 +31,8 @@ fn stable(html: &str) -> String {
 
 /// The size and composition of the JSON the page ships to the client.
 fn page_props(html: &str) -> serde_json::Value {
-    // The production stack stamps a CSP nonce onto every <script>, so the
-    // tag is matched by its id rather than verbatim.
+    // The production stack gives the theme's <script> tags a CSP nonce, so
+    // the tag is matched by its id rather than verbatim.
     let Some(start) = html.find(r#"id="__fse-props__""#) else {
         return serde_json::json!(null);
     };

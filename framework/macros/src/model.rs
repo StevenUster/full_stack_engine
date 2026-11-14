@@ -46,6 +46,7 @@ pub fn expand(args: TokenStream, item: &syn::ItemStruct) -> syn::Result<TokenStr
     let default_hooks = default_hooks(ident, opts.hooks);
 
     let table_json = table_json(item, &table)?;
+    let table_name = table.name.as_str();
     let permission = opt_str(opts.permission.as_deref());
     let path = opt_str(opts.path.as_deref());
     let public_read = opt_str(opts.public_read.as_deref());
@@ -134,6 +135,10 @@ pub fn expand(args: TokenStream, item: &syn::ItemStruct) -> syn::Result<TokenStr
                 };
 
             #default_hooks
+
+            impl ::full_stack_engine::models::Model for #ident {
+                const TABLE: &'static str = #table_name;
+            }
 
             #resource_impl
 

@@ -330,6 +330,64 @@ async fn register_login_logout_and_password_reset() {
     assert_eq!(res.status().as_u16(), 303);
 }
 
+/// Addresses are stored lower-cased; signing in and asking for a reset with
+/// the address typed differently must still find the account. SQLite's `=`
+/// is case-sensitive, so a lookup with the address as typed used to fail the
+/// login and silently send no reset mail.
+#[actix_web::test]
+async fn login_and_password_reset_ignore_email_case() {
+    let db = SqlitePool::connect(env!("DATABASE_URL")).await.unwrap();
+    sqlx::query("DELETE FROM users WHERE email LIKE 'case-%'")
+        .execute(&db)
+        .await
+        .unwrap();
+    let app = auth_app!(db, false);
+    let res = post_form!(
+        &app,
+        "/register",
+        [
+            ("first_name", "Anna"),
+            ("last_name", "Case"),
+            ("email", "case-anna@test.dev"),
+            ("password", "longenough"),
+            ("repeat_password", "longenough"),
+        ]
+    );
+    assert_eq!(res.status().as_u16(), 303);
+
+    let res = post_form!(
+        &app,
+        "/login",
+        [("email", " Case-Anna@TEST.dev "), ("password", "longenough")]
+    );
+    assert_eq!(res.status().as_u16(), 303, "the mixed-case address signs in");
+    assert!(
+        res.headers()
+            .get(SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("token="),
+    );
+
+    let reset_app = auth_app!(db, false); // fresh limiter for the reset route
+    let res = post_form!(
+        &reset_app,
+        "/forgot-password",
+        [("email", "CASE-ANNA@test.dev")]
+    );
+    assert_eq!(
+        body_string(res).await,
+        "forgot-password error= success=password_reset_sent"
+    );
+    let (token,): (Option<String>,) =
+        sqlx::query_as("SELECT reset_token FROM users WHERE email = 'case-anna@test.dev'")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    assert!(token.is_some(), "the reset was requested for the account");
+}
+
 #[actix_web::test]
 async fn email_verification_gate() {
     let db = SqlitePool::connect(env!("DATABASE_URL")).await.unwrap();

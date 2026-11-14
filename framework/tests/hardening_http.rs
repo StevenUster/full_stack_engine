@@ -17,6 +17,18 @@ use full_stack_engine::{Env, ScriptNonce};
 /// A page with an inline script, the shape Astro emits for hydration.
 const PAGE: &str = "<html><head><script>hydrate()</script></head><body>hi</body></html>";
 
+/// [`PAGE`] as the renderer returns it: loaded as a theme template, so its
+/// script is marked as the theme's own.
+fn rendered_page() -> String {
+    full_stack_engine::stamp_template_scripts(PAGE).into_owned()
+}
+
+/// A rendered page into which a context value smuggled a script — what a
+/// `| safe` of user input would produce.
+fn rendered_page_with_injection() -> String {
+    rendered_page().replace("hi", "<script>steal()</script>")
+}
+
 /// Mirrors the framework's own stack for the parts under test. Kept explicit
 /// rather than booting `FrameworkApp`, which would need a database, a theme and
 /// a validated environment.
@@ -34,8 +46,19 @@ macro_rules! csp_app {
                 })
                 .route(
                     "/page",
-                    web::get()
-                        .to(|| async { HttpResponse::Ok().content_type("text/html").body(PAGE) }),
+                    web::get().to(|| async {
+                        HttpResponse::Ok()
+                            .content_type("text/html")
+                            .body(rendered_page())
+                    }),
+                )
+                .route(
+                    "/injected",
+                    web::get().to(|| async {
+                        HttpResponse::Ok()
+                            .content_type("text/html")
+                            .body(rendered_page_with_injection())
+                    }),
                 )
                 .route(
                     "/data.json",
@@ -97,6 +120,36 @@ async fn production_pages_get_a_nonce_in_both_the_policy_and_the_body() {
         !policy.contains("script-src 'self' 'unsafe-inline'"),
         "{policy}"
     );
+}
+
+#[actix_web::test]
+async fn a_script_injected_into_a_page_gets_no_nonce() {
+    let app = csp_app!(Env::Prod);
+    let res =
+        test::call_service(&app, test::TestRequest::get().uri("/injected").to_request()).await;
+    let policy = res
+        .headers()
+        .get(CONTENT_SECURITY_POLICY)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    let body = body_of(&test::read_body(res).await);
+    let nonce = policy
+        .split("'nonce-")
+        .nth(1)
+        .and_then(|rest| rest.split('\'').next())
+        .unwrap()
+        .to_string();
+    // The theme's script runs…
+    assert!(
+        body.contains(&format!(r#"<script nonce="{nonce}">hydrate()"#)),
+        "{body}"
+    );
+    // …the injected one is served bare, and a nonce-based policy refuses it.
+    assert!(body.contains("<script>steal()</script>"), "{body}");
+    // The placeholder never leaves the server.
+    assert!(!body.contains("fse-csp-"), "{body}");
 }
 
 #[actix_web::test]
