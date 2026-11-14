@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use color_eyre::eyre::{Result, WrapErr, bail};
 
 /// The framework release this CLI scaffolds against.
-pub const FRAMEWORK_VERSION: &str = "12.1.0";
+pub const FRAMEWORK_VERSION: &str = "13.0.0";
 pub const ORM_VERSION: &str = "0.5.0";
 pub const THEME_VERSION: &str = "0.6.0";
 

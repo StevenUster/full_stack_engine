@@ -157,9 +157,17 @@ again and succeed.
 
 ## OpenAPI
 
-`models::openapi::spec()` builds an OpenAPI 3.0 document from the model
-registry — every `#[model(api)]` endpoint, with the right column names, types and
-nullability, and no chance of drifting from what the endpoint returns.
+`models::openapi::spec(info, reader)` builds an OpenAPI 3.0 document from the
+model registry — every `#[model(api)]` endpoint `reader` may call, with the right
+column names, types and nullability, and no chance of drifting from what the
+endpoint returns. An anonymous visitor gets the `public_read` models only: a
+schema names a model's columns (`private` ones included), so it is shown to who
+may read the rows and nobody else.
+
+`/api/docs` sets its own policy: scripts and styles from this site and the
+pinned Swagger UI directory on the CDN (the source ends in `/` — without it the
+source matches one exact URL and the page stays blank), no inline script (the
+start-up code is `/api/docs.js`), and integrity hashes on the CDN files.
 
 It describes generated routes only. `starter/src/services/api.rs` shows the
 pattern for an app that also hand-writes endpoints: generated paths as the base,

@@ -24,6 +24,18 @@ ignore = [
     # TLS-terminating proxy — so the h2 code path is never entered. Re-check
     # this reasoning if an app ever binds TLS directly.
     { id = "RUSTSEC-2026-0258", reason = "h2 0.3 reached only via actix-http; HTTP/2 is never negotiated behind the proxy" },
+    # SQLite before 3.54 can return uninitialized page-cache memory when it
+    # opens a database together with a crafted `-wal` file of a different page
+    # size. Not fixable by an update yet: the fix is the SQLite bundled by
+    # libsqlite3-sys 0.39, and no sqlx release accepts it (0.8 and 0.9 both
+    # require < 0.38). Drops out once sqlx does.
+    #
+    # Not reachable in these apps: they only ever open their own database in
+    # the data volume, which nothing else writes, and the attack needs a
+    # database and WAL file planted by a less trusted party. Re-check this if
+    # an app ever opens a SQLite file it received (an upload, a restore from
+    # an untrusted source).
+    { id = "RUSTSEC-2026-0459", reason = "only the app's own database is opened; the fix needs sqlx to accept libsqlite3-sys 0.39" },
 ]
 
 [licenses]

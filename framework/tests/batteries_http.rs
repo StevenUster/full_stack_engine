@@ -164,7 +164,7 @@ fn hand_written_paths_merge_over_the_generated_document() {
             "Event": { "type": "object", "properties": { "id": { "type": "integer" } } }
         }));
 
-    let doc = docs.build("https://example.com");
+    let doc = docs.build("https://example.com", None);
 
     assert_eq!(doc["openapi"], "3.0.3");
     assert_eq!(doc["info"]["title"], "Example API");
@@ -185,7 +185,7 @@ fn hand_written_paths_merge_over_the_generated_document() {
 
 #[test]
 fn a_document_with_no_hand_written_paths_is_still_valid() {
-    let doc = ApiDocs::new("API", "0.1.0", "").build("https://example.com");
+    let doc = ApiDocs::new("API", "0.1.0", "").build("https://example.com", None);
     assert!(doc["paths"].is_object());
     assert!(doc["components"]["schemas"]["Error"].is_object());
 }

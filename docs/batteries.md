@@ -207,6 +207,15 @@ the endpoints return. Hand-written routes are described next to their handlers
 and merged over the generated ones, so a hand-written entry replaces a
 generated path of the same name.
 
+The document shows each caller what they may call: an anonymous visitor the
+`public_read` models, a signed-in user also those their role holds
+`<base>.read` for — a model's schema names its columns, so it isn't shown to
+someone who may not read the rows. Hand-written paths are always included.
+
+`/api/docs` is Swagger UI from a pinned CDN version with integrity hashes,
+its start-up code served from `/api/docs.js` (no inline script), under its
+own policy that allows that one CDN directory and nothing else.
+
 Both routes mount after the app's own, so claiming `/api/docs` in `configure`
 replaces the page — the same override rule as everywhere else.
 

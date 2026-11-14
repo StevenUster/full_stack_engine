@@ -1,6 +1,6 @@
 [package]
 name = "full_stack_engine"
-version = "12.2.0"
+version = "13.0.0"
 edition = "2024"
 description = "A lightweight, opinionated Rust web framework built on top of Actix-web, SQLx, and Tera."
 license = "MIT OR Apache-2.0"
@@ -25,7 +25,7 @@ full_stack_engine_macros = { version = "0.5.0", path = "macros" }
 fse-schema = { version = "0.5.0", path = "../fse-orm/schema" }
 inventory = "0.3"
 actix-web = "4.12.1"
-actix-files = "0.6.9"
+actix-files = "0.7.4"
 # `governor` directly, not `actix-governor`: that wrapper is GPL-3.0-or-later,
 # which would make every binary built on this MIT/Apache-2.0 framework a GPLv3
 # derivative. The algorithm is in `governor` (MIT); the Actix middleware around
