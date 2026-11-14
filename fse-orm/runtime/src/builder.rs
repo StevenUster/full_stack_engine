@@ -3,6 +3,13 @@
 //! Same operator vocabulary as the checked `find!` macro, so moving a query
 //! between the two is mechanical. No `_opt` operators here: compose optional
 //! filters with plain `if`.
+//!
+//! An UPDATE or DELETE without any `filter` refuses to run unless the caller
+//! said `.all_rows()` — the builders' counterpart of the checked macros'
+//! mandatory `all`. Filters here are composed at runtime, typically with
+//! `if`, so "no filter" is usually a branch nobody meant to take: without
+//! the guard, a condition that ends up absent would rewrite or delete the
+//! whole table instead of failing.
 
 use std::marker::PhantomData;
 
@@ -140,6 +147,7 @@ pub struct UpdateBuilder {
     table: &'static str,
     sets: Vec<(&'static str, BindFn)>,
     conds: Vec<Cond>,
+    all_rows: bool,
 }
 
 impl UpdateBuilder {
@@ -148,6 +156,7 @@ impl UpdateBuilder {
             table,
             sets: Vec::new(),
             conds: Vec::new(),
+            all_rows: false,
         }
     }
 
@@ -159,20 +168,34 @@ impl UpdateBuilder {
         self
     }
 
-    /// Add a condition; multiple `filter` calls are ANDed. No filter means
-    /// every row, as in SQL.
+    /// Add a condition; multiple `filter` calls are ANDed. Without any,
+    /// [`execute`](Self::execute) refuses to run unless
+    /// [`all_rows`](Self::all_rows) was called.
     pub fn filter(mut self, cond: Cond) -> Self {
         self.conds.push(cond);
         self
     }
 
+    /// Opt in to updating every row when no `filter` is given. Filters
+    /// added as well still apply.
+    pub fn all_rows(mut self) -> Self {
+        self.all_rows = true;
+        self
+    }
+
     /// Returns the number of updated rows.
+    ///
+    /// # Errors
+    ///
+    /// `sqlx::Error::InvalidArgument` without any `set`, or without any
+    /// `filter` and no [`all_rows`](Self::all_rows) — nothing is executed.
     pub async fn execute(self, db: impl sqlx::SqliteExecutor<'_>) -> sqlx::Result<u64> {
         if self.sets.is_empty() {
-            return Err(sqlx::Error::Protocol(
+            return Err(sqlx::Error::InvalidArgument(
                 "UpdateBuilder needs at least one set()".into(),
             ));
         }
+        refuse_unfiltered("UpdateBuilder", self.table, &self.conds, self.all_rows)?;
         let mut qb = QueryBuilder::new(format!("UPDATE {} SET ", quote_ident(self.table)));
         for (i, (name, bind)) in self.sets.iter().enumerate() {
             if i > 0 {
@@ -190,6 +213,7 @@ impl UpdateBuilder {
 pub struct DeleteBuilder {
     table: &'static str,
     conds: Vec<Cond>,
+    all_rows: bool,
 }
 
 impl DeleteBuilder {
@@ -197,23 +221,55 @@ impl DeleteBuilder {
         Self {
             table,
             conds: Vec::new(),
+            all_rows: false,
         }
     }
 
-    /// Add a condition; multiple `filter` calls are ANDed. No filter means
-    /// every row, as in SQL.
+    /// Add a condition; multiple `filter` calls are ANDed. Without any,
+    /// [`execute`](Self::execute) refuses to run unless
+    /// [`all_rows`](Self::all_rows) was called.
     pub fn filter(mut self, cond: Cond) -> Self {
         self.conds.push(cond);
         self
     }
 
+    /// Opt in to deleting every row when no `filter` is given. Filters
+    /// added as well still apply.
+    pub fn all_rows(mut self) -> Self {
+        self.all_rows = true;
+        self
+    }
+
     /// Returns the number of deleted rows.
+    ///
+    /// # Errors
+    ///
+    /// `sqlx::Error::InvalidArgument` without any `filter` and no
+    /// [`all_rows`](Self::all_rows) — nothing is executed.
     pub async fn execute(self, db: impl sqlx::SqliteExecutor<'_>) -> sqlx::Result<u64> {
+        refuse_unfiltered("DeleteBuilder", self.table, &self.conds, self.all_rows)?;
         let mut qb = QueryBuilder::new(format!("DELETE FROM {}", quote_ident(self.table)));
         push_where(&self.conds, &mut qb);
         let result = qb.build().execute(db).await?;
         Ok(result.rows_affected())
     }
+}
+
+/// The guard behind `all_rows`: an UPDATE/DELETE with no condition is an
+/// error unless explicitly requested.
+fn refuse_unfiltered(
+    builder: &str,
+    table: &str,
+    conds: &[Cond],
+    all_rows: bool,
+) -> sqlx::Result<()> {
+    if conds.is_empty() && !all_rows {
+        return Err(sqlx::Error::InvalidArgument(format!(
+            "{builder} on `{table}` has no filter and would affect every row; \
+             add a filter, or call .all_rows() if every row is meant"
+        )));
+    }
+    Ok(())
 }
 
 fn push_where(conds: &[Cond], qb: &mut QueryBuilder<'_, Sqlite>) {

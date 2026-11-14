@@ -30,8 +30,36 @@
 //! password reset, delete the account — apps add their own sections through
 //! [`crate::FrameworkApp::page_context`] and the theme's `SettingsSections`
 //! component, see [`settings_context`]) and the user administration pages
-//! (`/users`, guarded by `users.read`/`users.write`, admin-only escalation
-//! guards) are included.
+//! (`/users`, guarded by `users.read`/`users.write`) are included. A
+//! `users.write` holder can only assign roles whose permissions it holds
+//! itself, cannot change its own role, and cannot change or delete an account
+//! whose role carries permissions it lacks (see [`Role::is_covered_by`]).
+//!
+//! ## Single-use tokens
+//!
+//! Verification, password-reset and email-change links carry a random token;
+//! the `users` table stores only its SHA-256 ([`crate::auth::hash_token`]), so
+//! a leaked database or backup holds no working link. Tokens issued while they
+//! were still stored as they are match no link now — they expire within a day
+//! anyway; the user asks for a new one. Apps that send a reset link
+//! themselves call [`crate::auth::issue_reset_token`] and never write
+//! `reset_token` directly.
+//!
+//! ## Logout
+//!
+//! Logging out revokes the session server-side, not just the cookie: a copy
+//! of the token stops working too. Revocation is a per-user cutoff
+//! ([`crate::auth::revoke_sessions`]), so logging out ends the account's
+//! sessions on **every** device.
+//!
+//! ## Rate limits
+//!
+//! Per client address (see [`crate::rate_limiter::TrustedProxies`] for what
+//! that is behind a proxy) generous enough for a whole NAT — an event's Wi-Fi
+//! — to sign in at once, plus, on login and forgot-password, a strict limit
+//! per address *and* email so that guessing one account's password from one
+//! address stays slow. The numbers and their reasons are the `*_PER_*`
+//! constants below.
 //!
 //! Self-registered accounts get the role named `"user"`
 //! (`R::from_role_str("user")` decides what that means for the app).
@@ -44,8 +72,6 @@
 //! [`bootstrap_admin`]). Safe to leave the variables set permanently — once an
 //! admin exists it is a no-op.
 
-use std::sync::OnceLock;
-
 use actix_web::http::header::LOCATION;
 use actix_web::{HttpRequest, HttpResponse, web};
 use serde::Deserialize;
@@ -53,17 +79,54 @@ use serde_json::json;
 use tracing::Instrument as _;
 use validator::{Validate, ValidationErrors};
 
-use crate::auth::{create_jwt, hash_password, verify_password};
+use crate::auth::{
+    create_jwt, hash_password_async, hash_token, issue_reset_token, new_single_use_token,
+    token_expiry, verify_password_async,
+};
 use crate::error::{AppError, AppResult, ErrorContext as _};
 use crate::modules::ModuleDef;
-use crate::rate_limiter::{auth_rate_limiter, custom_rate_limiter};
+use crate::rate_limiter::{AccountLimit, custom_rate_limiter};
 use crate::structs::{Role, User};
 use crate::{AppData, RenderTplExt};
 
 /// Role name assigned to self-registered accounts.
 const DEFAULT_ROLE: &str = "user";
-/// How long a single-use email token (verification, password reset) lives.
-const TOKEN_TTL_HOURS: i64 = 24;
+
+// Rate limits, as (seconds per request, burst). Everything per client address
+// is shared by everyone behind one NAT, so those limits are sized for a crowd
+// signing in at once; what keeps a single account safe is the per-account one.
+
+/// `POST /login` per client address: 20 at once, then one every 3 s
+/// (20/min). Room for a room full of people at an event's Wi-Fi signing in
+/// together; still bounds password spraying across many accounts from one
+/// address to 1,200 attempts an hour, each paying an Argon2 verification.
+const LOGIN_PER_IP: (u64, u32) = (3, 20);
+/// `POST /login` per client address *and* email: 5 at once (typos), then one
+/// a minute — 1,440 guesses a day at one account from one address, against
+/// the 8,640 the old one-per-10-s per-address limit allowed. Keyed by address
+/// as well, so a stranger cannot lock someone out by spending their attempts.
+const LOGIN_PER_ACCOUNT: (u64, u32) = (60, 5);
+/// `POST /register` per client address: 20 at once, then one every 15 s —
+/// an event's sign-up drive gets through, a script creating accounts does not
+/// get far.
+const REGISTER_PER_IP: (u64, u32) = (15, 20);
+/// `POST /forgot-password` per client address: 10 at once, then 10 an hour.
+/// It sends mail to a caller-chosen address; the old one-an-hour per address
+/// left a whole NAT with one reset an hour between them.
+const FORGOT_PER_IP: (u64, u32) = (360, 10);
+/// `POST /forgot-password` per client address and email: 2 at once (the first
+/// mail went to spam), then one every 15 minutes — one address cannot flood
+/// one inbox.
+const FORGOT_PER_ACCOUNT: (u64, u32) = (900, 2);
+/// `POST /reset-password` per client address. The token has 256 random bits,
+/// so this guards the Argon2 hash a submission costs rather than the token;
+/// sized like login.
+const RESET_PER_IP: (u64, u32) = (3, 20);
+
+static LOGIN_ACCOUNT_LIMIT: std::sync::LazyLock<AccountLimit> =
+    std::sync::LazyLock::new(|| AccountLimit::every(LOGIN_PER_ACCOUNT.0, LOGIN_PER_ACCOUNT.1));
+static FORGOT_ACCOUNT_LIMIT: std::sync::LazyLock<AccountLimit> =
+    std::sync::LazyLock::new(|| AccountLimit::every(FORGOT_PER_ACCOUNT.0, FORGOT_PER_ACCOUNT.1));
 
 /// The auth module — pass to [`crate::FrameworkApp::module`]. `R` is the
 /// app's role enum from `define_roles!`.
@@ -131,7 +194,7 @@ pub async fn bootstrap_admin<R: Role>(
         return Ok(());
     }
 
-    let hashed = hash_password(&password)?;
+    let hashed = hash_password_async(&password).await?;
     sqlx::query("INSERT INTO users (email, password, role, is_verified) VALUES (?, ?, ?, 1)")
         .bind(&email)
         .bind(&hashed)
@@ -150,33 +213,33 @@ fn mount<R: Role>(cfg: &mut web::ServiceConfig) {
     cfg.service(
         web::resource("/login")
             .route(web::post().to(login_submit::<R>))
-            .wrap(auth_rate_limiter()),
+            .wrap(custom_rate_limiter(LOGIN_PER_IP.0, LOGIN_PER_IP.1)),
     );
-    cfg.route("/logout", web::get().to(logout));
-    cfg.route("/logout", web::post().to(logout));
+    cfg.route("/logout", web::get().to(logout::<R>));
+    cfg.route("/logout", web::post().to(logout::<R>));
 
     cfg.route("/register", web::get().to(register_form));
     cfg.service(
         web::resource("/register")
             .route(web::post().to(register_submit))
-            .wrap(auth_rate_limiter()),
+            .wrap(custom_rate_limiter(REGISTER_PER_IP.0, REGISTER_PER_IP.1)),
     );
     cfg.route("/register-success", web::get().to(register_success));
     cfg.route("/verify-email", web::get().to(verify_email));
 
     cfg.route("/forgot-password", web::get().to(forgot_password_form));
     cfg.service(
-        // Sends an email to a caller-chosen address: a small burst to allow
-        // correcting a typo, then effectively one per hour per IP.
+        // Sends an email to a caller-chosen address; also limited per address
+        // and email inside the handler.
         web::resource("/forgot-password")
             .route(web::post().to(forgot_password_submit))
-            .wrap(custom_rate_limiter(3600, 1)),
+            .wrap(custom_rate_limiter(FORGOT_PER_IP.0, FORGOT_PER_IP.1)),
     );
     cfg.route("/reset-password", web::get().to(reset_password_form));
     cfg.service(
         web::resource("/reset-password")
             .route(web::post().to(reset_password_submit))
-            .wrap(auth_rate_limiter()),
+            .wrap(custom_rate_limiter(RESET_PER_IP.0, RESET_PER_IP.1)),
     );
 
     cfg.route("/settings", web::get().to(settings_page::<R>));
@@ -233,10 +296,6 @@ async fn fetch_by_email(db: &sqlx::SqlitePool, email: &str) -> sqlx::Result<Opti
     .await
 }
 
-fn token_expiry() -> chrono::NaiveDateTime {
-    chrono::Utc::now().naive_utc() + chrono::Duration::hours(TOKEN_TTL_HOURS)
-}
-
 fn now() -> chrono::NaiveDateTime {
     chrono::Utc::now().naive_utc()
 }
@@ -259,27 +318,42 @@ struct LoginForm {
     password: String,
 }
 
-static DUMMY_HASH: OnceLock<String> = OnceLock::new();
+/// What a login for an unknown address verifies against, so it costs the same
+/// Argon2 work as a wrong password (no timing-based account enumeration).
+/// Computed with the live parameters on first use — a hard-coded hash would
+/// drift from them, and then the two paths would differ in time again.
+static DUMMY_HASH: tokio::sync::OnceCell<String> = tokio::sync::OnceCell::const_new();
 
 async fn login_submit<R: Role>(
     data: web::Data<AppData>,
     req: HttpRequest,
     form: web::Form<LoginForm>,
 ) -> AppResult {
-    let user = fetch_by_email(&data.db, &form.email).await?;
+    // Before any database or Argon2 work: a refused guess must cost nothing.
+    let email = crate::text::normalize_email(&form.email);
+    if let Some(refusal) = LOGIN_ACCOUNT_LIMIT.refusal(&req, &email) {
+        return Ok(refusal);
+    }
 
-    let dummy_hash = DUMMY_HASH.get_or_init(|| {
-        hash_password("dummy_password_for_timing_safety").unwrap_or_else(|_| {
-            "$argon2id$v=19$m=4096,t=3,p=1$c29tZXNhbHQ$i6PrS9n+AdfNf/U7/lH1XQ".to_string()
-        })
-    });
+    let user = fetch_by_email(&data.db, &email).await?;
+
+    let dummy_hash = DUMMY_HASH
+        .get_or_try_init(|| hash_password_async("dummy_password_for_timing_safety"))
+        .await
+        .context("hashing the login timing-safety password")?;
     let hash = user.as_ref().map_or(dummy_hash.as_str(), |u| &u.password);
 
     // Always verify against some hash so a missing account takes as long as
-    // a wrong password (no timing-based account enumeration).
-    let password_ok = verify_password(&form.password, hash);
+    // a wrong password (no timing-based account enumeration). On the blocking
+    // pool: Argon2 inline would stall every connection of this worker.
+    let password_ok = verify_password_async(&form.password, hash).await;
 
-    let Some(user) = user.filter(|u| password_ok && !R::from_role_str(&u.role).is_none()) else {
+    // A stored role no role has is no access, like the declared no-access role.
+    let user = user.and_then(|u| {
+        let role = R::try_from_role_str(&u.role).filter(|role| !role.is_none())?;
+        password_ok.then_some((u, role))
+    });
+    let Some((user, role)) = user else {
         return Ok(req
             .render_tpl("login", &json!({"error": "invalid_credentials"}))
             .await);
@@ -295,7 +369,7 @@ async fn login_submit<R: Role>(
         id: user.id,
         email: user.email,
         password: user.password,
-        role: R::from_role_str(&user.role),
+        role,
         created_at: user.created_at,
         is_verified: user.is_verified,
         verification_token: None,
@@ -309,13 +383,27 @@ async fn login_submit<R: Role>(
         .finish())
 }
 
-async fn logout(data: web::Data<AppData>) -> HttpResponse {
-    let cookie = crate::auth::logout_cookie(&data);
+/// Ends the session: revokes it server-side when the request carries one
+/// that is still accepted, then clears the cookie.
+///
+/// Clearing the cookie alone left the token itself valid until it expired — a
+/// copy taken from the browser, a proxy log or a shared machine kept working
+/// after "log out". Revocation is a per-user cutoff
+/// ([`crate::auth::revoke_sessions`]), so this signs the user out on every
+/// device. Only a session that is still accepted can revoke: a token that was
+/// already revoked (stolen, say, before a password reset) cannot sign its
+/// owner out of the sessions they started since.
+async fn logout<R: Role>(data: web::Data<AppData>, req: HttpRequest) -> AppResult {
+    if let Ok(claims) = crate::auth::read_jwt::<R>(&req)
+        && crate::auth::session_is_current(&data.db, claims.sub, claims.iat).await?
+    {
+        crate::auth::revoke_sessions(&data.db, claims.sub).await?;
+    }
 
-    HttpResponse::SeeOther()
+    Ok(HttpResponse::SeeOther()
         .append_header((LOCATION, "/login"))
-        .cookie(cookie)
-        .finish()
+        .cookie(crate::auth::logout_cookie(&data))
+        .finish())
 }
 
 // --------------------------------------------------------------- register
@@ -423,13 +511,16 @@ async fn register_submit(
             .await);
     }
 
-    let hashed_password =
-        hash_password(&form.password).map_err(|e| AppError::Internal(e.to_string()))?;
+    let hashed_password = hash_password_async(&form.password)
+        .await
+        .context("hashing the new account's password")?;
 
     let is_verified = !data.email_verification_enabled;
-    let verification_token = data
+    // The link gets the token, the row only its hash.
+    let (verification_token, verification_hash) = data
         .email_verification_enabled
-        .then(|| uuid::Uuid::new_v4().to_string());
+        .then(new_single_use_token)
+        .unzip();
     let expires_at = verification_token.as_ref().map(|_| token_expiry());
 
     let insert_result = sqlx::query(
@@ -444,7 +535,7 @@ async fn register_submit(
     .bind(&first_name)
     .bind(&last_name)
     .bind(is_verified)
-    .bind(&verification_token)
+    .bind(&verification_hash)
     .bind(expires_at)
     .execute(&data.db)
     .await;
@@ -555,7 +646,7 @@ async fn verify_email(
          verification_token_expires_at = NULL \
          WHERE verification_token = ? AND verification_token_expires_at > ?",
     )
-    .bind(token)
+    .bind(hash_token(token))
     .bind(now())
     .execute(&data.db)
     .await?
@@ -589,18 +680,19 @@ async fn forgot_password_submit(
 ) -> AppResult {
     let success_ctx = json!({"success": "password_reset_sent"});
 
+    // Checked for unknown addresses too, so the limit itself says nothing
+    // about which addresses have accounts.
+    let email = crate::text::normalize_email(&form.email);
+    if let Some(refusal) = FORGOT_ACCOUNT_LIMIT.refusal(&req, &email) {
+        return Ok(refusal);
+    }
+
     // Unknown addresses get the exact same response — no enumeration.
-    let Some(user) = fetch_by_email(&data.db, &form.email).await? else {
+    let Some(user) = fetch_by_email(&data.db, &email).await? else {
         return Ok(req.render_tpl("forgot-password", &success_ctx).await);
     };
 
-    let token = uuid::Uuid::new_v4().to_string();
-    sqlx::query("UPDATE users SET reset_token = ?, reset_token_expires_at = ? WHERE id = ?")
-        .bind(&token)
-        .bind(token_expiry())
-        .bind(user.id)
-        .execute(&data.db)
-        .await?;
+    let token = issue_reset_token(&data.db, user.id).await?;
 
     let reset_url = format!(
         "{}://{}/reset-password?token={token}",
@@ -675,12 +767,13 @@ async fn reset_password_submit(
         )));
     }
 
-    let hashed_password =
-        hash_password(&form.password).map_err(|e| AppError::Internal(e.to_string()))?;
+    let hashed_password = hash_password_async(&form.password)
+        .await
+        .context("hashing the reset password")?;
 
     // Consuming the token clears it, and stamps `sessions_valid_after` so
     // any JWTs issued before the reset are invalidated. Expired tokens match
-    // no row.
+    // no row; the row holds the token's hash, so that is what is compared.
     //
     // `RETURNING id` so the user's cached session cutoff can be dropped:
     // bumping the column alone would leave outstanding tokens working until the
@@ -693,7 +786,7 @@ async fn reset_password_submit(
     )
     .bind(&hashed_password)
     .bind(chrono::Utc::now().timestamp())
-    .bind(&form.token)
+    .bind(hash_token(&form.token))
     .bind(now())
     .fetch_optional(&data.db)
     .await?;
@@ -818,13 +911,13 @@ async fn change_email_submit<R: Role>(
         return render_settings(json!({"email_success": "email_updated"})).await;
     }
 
-    let token = uuid::Uuid::new_v4().to_string();
+    let (token, token_hash) = new_single_use_token();
     sqlx::query(
         "UPDATE users SET pending_email = ?, email_change_token = ?, \
          email_change_token_expires_at = ? WHERE id = ?",
     )
     .bind(&new_email)
-    .bind(&token)
+    .bind(&token_hash)
     .bind(token_expiry())
     .bind(user_id)
     .execute(&data.db)
@@ -866,7 +959,7 @@ async fn verify_email_change(
         "SELECT id, pending_email FROM users \
          WHERE email_change_token = ? AND email_change_token_expires_at > ?",
     )
-    .bind(token)
+    .bind(hash_token(token))
     .bind(now())
     .fetch_optional(&data.db)
     .await?;
@@ -911,13 +1004,7 @@ async fn settings_password_reset<R: Role>(
         .await?
         .ok_or_else(|| AppError::NotFound("User not found".to_string()))?;
 
-    let token = uuid::Uuid::new_v4().to_string();
-    sqlx::query("UPDATE users SET reset_token = ?, reset_token_expires_at = ? WHERE id = ?")
-        .bind(&token)
-        .bind(token_expiry())
-        .bind(user_id)
-        .execute(&data.db)
-        .await?;
+    let token = issue_reset_token(&data.db, user_id).await?;
 
     let reset_url = format!(
         "{}://{}/reset-password?token={token}",
@@ -1083,7 +1170,8 @@ async fn user_detail<R: Role>(
         .await)
 }
 
-/// Loads the target user's role, for the admin escalation guards.
+/// Loads the target user's role, for the escalation guards. A stored name no
+/// role has is the no-access role, as everywhere else it is read.
 async fn target_role<R: Role>(data: &AppData, user_id: i64) -> Result<R, AppError> {
     let (role,): (String,) = sqlx::query_as("SELECT role FROM users WHERE id = ?")
         .bind(user_id)
@@ -1098,6 +1186,14 @@ struct UserUpdateForm {
     role: String,
 }
 
+/// Changes a user's role.
+///
+/// `users.write` lets an account manage others, never outgrow itself: the
+/// actor may only assign a role whose permissions it holds itself (an admin
+/// holds all), may not change its own role, and may not touch an account whose
+/// current role carries a permission it lacks. Without that, a `users.write`
+/// holder could hand itself — or an accomplice — any role short of admin,
+/// `admin_settings.write` included.
 async fn user_update<R: Role>(
     data: web::Data<AppData>,
     user: AuthUser<R>,
@@ -1109,16 +1205,16 @@ async fn user_update<R: Role>(
 
     // Only accept input that names a real role, and store the canonical
     // value; a typo would otherwise silently map to the no-access role.
-    let new_role = R::from_role_str(&form.role);
-    if new_role.as_str() != form.role.trim().to_lowercase() {
+    let Some(new_role) = R::try_from_role_str(&form.role) else {
         return Err(AppError::BadRequest("Unknown role".to_string()));
-    }
+    };
 
-    // Defense in depth: only admins may touch admin accounts or hand out an
-    // admin role, so a role holding `users.write` can never promote itself
-    // (or a colluding account) past its own privileges.
-    if (new_role.is_admin() || target_role::<R>(&data, user_id).await?.is_admin())
-        && !user.claims.role.is_admin()
+    let actor = &user.claims.role;
+    // Not even an admin: demoting oneself is how an app loses its last admin.
+    if user_id == user.claims.sub {
+        return Err(AppError::NoAuth);
+    }
+    if !new_role.is_covered_by(actor) || !target_role::<R>(&data, user_id).await?.is_covered_by(actor)
     {
         return Err(AppError::NoAuth);
     }
@@ -1145,8 +1241,12 @@ async fn user_delete<R: Role>(
     user.require_permission("users.write")?;
     let user_id = *path;
 
-    // Same guard as `user_update`: only admins may remove admin accounts.
-    if target_role::<R>(&data, user_id).await?.is_admin() && !user.claims.role.is_admin() {
+    // Same guard as `user_update`: only an account whose role carries nothing
+    // the actor lacks can be removed by it.
+    if !target_role::<R>(&data, user_id)
+        .await?
+        .is_covered_by(&user.claims.role)
+    {
         return Err(AppError::NoAuth);
     }
 

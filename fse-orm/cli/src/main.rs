@@ -14,7 +14,7 @@ fse — the full_stack_engine tool
 USAGE:
     fse new <name> [--framework-path <repo>]
     fse migrate [--dry-run] [--yes] [--no-prepare]
-    fse prepare
+    fse prepare [--check]
     fse routes
     fse sync
     fse module add <crate[@version] | git-url | folder> [--tag|--branch|--rev <ref>] [--package <crate>]
@@ -38,7 +38,16 @@ pending to the database from DATABASE_URL (env or .env), then refreshes
 the offline query cache (.sqlx/) — pass --no-prepare to skip that last
 step. `fse prepare` runs just that last step on its own, e.g. after
 editing a query without changing the schema. Both cover query!-family
-call sites under src/ and tests/, including #[cfg(test)] code.
+call sites under src/ and tests/, including #[cfg(test)] code, and leave
+.sqlx/ untouched when the build fails. `fse prepare --check` writes
+nothing and fails when .sqlx/ is out of date — for CI (it needs a
+migrated database at DATABASE_URL, like `fse prepare`).
+
+A migration that fails to apply is undone when `fse migrate` generated it
+in the same run (file removed, snapshot restored): fix the data or the
+struct and rerun. One that needs a manual edit is written but not applied;
+it fails on every database until its fse_todo(...) placeholders are
+replaced.
 
 Modules are crates that add models, routes, pages and more to the app.
 `fse module add` installs one from crates.io, a (private) git repository
@@ -53,6 +62,7 @@ OPTIONS:
     --dry-run     print the pending schema change, write nothing
     --yes, -y     skip confirmation prompts
     --no-prepare  skip refreshing the query cache after applying
+    --check       (prepare) only verify .sqlx/ is up to date, write nothing
 
 Configuration (all optional) lives in fse.toml under [orm]:
 tables_dir, migrations_dir, snapshot_path, database_url_env and
@@ -172,7 +182,11 @@ fn main() -> Result<()> {
         }
         Some("prepare") => {
             let cfg = config::load(&root)?;
-            prepare::run(&root, &cfg, None)?;
+            if flag("--check") {
+                prepare::check(&root, &cfg, None)?;
+            } else {
+                prepare::run(&root, &cfg, None)?;
+            }
         }
         Some("new") => {
             let Some(name) = args.get(1).filter(|a| !a.starts_with('-')) else {

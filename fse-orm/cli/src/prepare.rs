@@ -20,6 +20,14 @@
 //! silently never run its capture side effect without it. So both `src/`
 //! and `tests/` need their `.rs` files touched, and `cargo check` needs
 //! `--tests` to actually compile that code.
+//!
+//! The queries are captured into a fresh temporary directory and only
+//! replace the committed cache once `cargo check` has succeeded. Clearing
+//! `.sqlx/` first would leave it empty after a failed check — and an empty
+//! cache breaks every offline (Docker) build until someone notices. The
+//! same capture backs `fse prepare --check`, which compares instead of
+//! replacing: CI's way to catch a query changed without refreshing the
+//! cache.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -30,9 +38,15 @@ use color_eyre::eyre::{Result, WrapErr, bail};
 
 use crate::config::{self, OrmConfig};
 
-pub fn run(root: &Path, cfg: &OrmConfig, database_url: Option<&str>) -> Result<()> {
-    let url = config::resolve_database_url(root, cfg, database_url)?;
+/// One cache to capture: the app's own (`package: None`) or a local
+/// module's.
+struct Cache {
+    dir: PathBuf,
+    package: Option<String>,
+    touch: Vec<PathBuf>,
+}
 
+fn caches(root: &Path, cfg: &OrmConfig) -> Result<Vec<Cache>> {
     // Local modules compile as part of the app, so their queries land in
     // the app's cache too — where sqlx looks for a workspace member's.
     let local_modules: Vec<_> = crate::modules::discover(root, cfg)?
@@ -41,9 +55,38 @@ pub fn run(root: &Path, cfg: &OrmConfig, database_url: Option<&str>) -> Result<(
         .collect();
     let mut touch: Vec<PathBuf> = vec![root.join("src"), root.join("tests")];
     touch.extend(local_modules.iter().map(|m| m.dir.join("src")));
+    let mut caches = vec![Cache {
+        dir: root.join(".sqlx"),
+        package: None,
+        touch,
+    }];
+    // A module also keeps its own: compiled as a git or crates.io dependency
+    // of another app, sqlx only looks inside the module.
+    caches.extend(local_modules.iter().map(|module| Cache {
+        dir: module.dir.join(".sqlx"),
+        package: Some(module.name.clone()),
+        touch: vec![module.dir.join("src"), module.dir.join("tests")],
+    }));
+    Ok(caches)
+}
+
+pub fn run(root: &Path, cfg: &OrmConfig, database_url: Option<&str>) -> Result<()> {
+    let url = config::resolve_database_url(root, cfg, database_url)?;
+    let caches = caches(root, cfg)?;
 
     println!("refreshing query cache ...");
-    let count = capture(root, &url, &root.join(".sqlx"), None, &touch)?;
+    // Every capture first, then every replacement: a failing module build
+    // leaves all caches as they were, not just its own.
+    let mut captured = Vec::new();
+    for cache in &caches {
+        captured.push(capture(root, &url, cache)?);
+    }
+    let mut counts = Vec::new();
+    for (cache, fresh) in caches.iter().zip(&captured) {
+        counts.push(replace_query_files(fresh.path(), &cache.dir)?);
+    }
+
+    let count = counts[0];
     if count == 0 {
         println!(
             "warning: no queries found — nothing written to .sqlx (no find!/insert!/update!/query! call sites?)"
@@ -55,69 +98,173 @@ pub fn run(root: &Path, cfg: &OrmConfig, database_url: Option<&str>) -> Result<(
         );
     }
 
-    // A module also keeps its own: compiled as a git or crates.io dependency
-    // of another app, sqlx only looks inside the module.
-    for module in &local_modules {
-        let dir = module.dir.join(".sqlx");
-        let count = capture(
-            root,
-            &url,
-            &dir,
-            Some(&module.name),
-            &[module.dir.join("src"), module.dir.join("tests")],
-        )?;
+    for (module, &count) in caches.iter().zip(&counts).skip(1) {
         if count > 0 {
             println!(
                 "module {}: {count} queries in {}",
-                module.name,
-                dir.display()
+                module.package.as_deref().unwrap_or_default(),
+                module.dir.display()
             );
         }
     }
     Ok(())
 }
 
-/// One `cargo check` (of the whole app, or of `package`) that writes every
-/// query it compiles into `cache_dir`, replacing the query files there.
-fn capture(
-    root: &Path,
-    url: &str,
-    cache_dir: &Path,
-    package: Option<&str>,
-    touch: &[PathBuf],
-) -> Result<usize> {
+/// `fse prepare --check`: captures every cache like [`run`], but only
+/// compares — nothing under `.sqlx/` is written.
+///
+/// # Errors
+///
+/// When a cache is missing a query the code now has, or keeps one it no
+/// longer has (or one with outdated metadata) — run `fse prepare`.
+pub fn check(root: &Path, cfg: &OrmConfig, database_url: Option<&str>) -> Result<()> {
+    let url = config::resolve_database_url(root, cfg, database_url)?;
+    let mut stale = Vec::new();
+    for cache in caches(root, cfg)? {
+        let fresh = capture(root, &url, &cache)?;
+        let diff = compare(&cache.dir, fresh.path())?;
+        if !diff.is_clean() {
+            stale.push(format!("{}: {diff}", cache.dir.display()));
+        }
+    }
+    if !stale.is_empty() {
+        bail!(
+            "the query cache is out of date — run `fse prepare` and commit .sqlx:\n  {}",
+            stale.join("\n  ")
+        );
+    }
+    println!("query cache is up to date.");
+    Ok(())
+}
+
+/// Replaces the query files in `cache_dir` with the freshly captured ones
+/// in `fresh`. Returns how many there are now.
+fn replace_query_files(fresh: &Path, cache_dir: &Path) -> Result<usize> {
     fs::create_dir_all(cache_dir)
         .wrap_err_with(|| format!("cannot create {}", cache_dir.display()))?;
-    // Only delete our own query-*.json files, never touch anything else a
-    // user may have placed in .sqlx.
-    for file in query_files(cache_dir)? {
-        fs::remove_file(&file).wrap_err_with(|| format!("cannot remove {}", file.display()))?;
+    // New files in first, stale ones out after: interrupted halfway, the
+    // cache holds a superset (harmless), never a gap.
+    let captured = query_files(fresh)?;
+    let mut names = Vec::new();
+    for file in &captured {
+        let name = file.file_name().expect("query file has a name");
+        let target = cache_dir.join(name);
+        fs::copy(file, &target).wrap_err_with(|| format!("cannot write {}", target.display()))?;
+        names.push(name.to_owned());
     }
-    for dir in touch {
+    // Only our own query-*.json files are ever removed, never anything else
+    // a user may have placed in .sqlx.
+    for old in query_files(cache_dir)? {
+        if !names.iter().any(|n| Some(n.as_os_str()) == old.file_name()) {
+            fs::remove_file(&old).wrap_err_with(|| format!("cannot remove {}", old.display()))?;
+        }
+    }
+    Ok(captured.len())
+}
+
+/// One `cargo check` (of the whole app, or of `cache.package`) that writes
+/// every query it compiles into a new temporary directory, returned on
+/// success. The real cache is never touched here.
+fn capture(root: &Path, url: &str, cache: &Cache) -> Result<TempDir> {
+    for dir in &cache.touch {
         touch_rs_files(dir)?;
     }
-    let cache_dir_abs = cache_dir
-        .canonicalize()
-        .wrap_err_with(|| format!("cannot resolve {}", cache_dir.display()))?;
+    let out = TempDir::new()?;
 
     let mut command = Command::new("cargo");
     command.arg("check").arg("--tests");
-    if let Some(package) = package {
+    if let Some(package) = &cache.package {
         command.args(["-p", package]);
     }
     let status = command
         .current_dir(root)
         .env("DATABASE_URL", url)
         .env("SQLX_OFFLINE", "false")
-        .env("SQLX_OFFLINE_DIR", &cache_dir_abs)
+        .env("SQLX_OFFLINE_DIR", out.path())
         .status()
         .wrap_err("failed to run `cargo check`")?;
     if !status.success() {
         bail!(
-            "`cargo check` failed while refreshing the query cache — fix the build error and rerun"
+            "`cargo check` failed while capturing the query cache — fix the build error and \
+             rerun (the existing .sqlx was left as it was)"
         );
     }
-    Ok(query_files(cache_dir)?.len())
+    Ok(out)
+}
+
+/// How a committed cache differs from a fresh capture.
+#[derive(Debug, Default)]
+struct CacheDiff {
+    missing: usize,
+    outdated: usize,
+    extra: usize,
+}
+
+impl CacheDiff {
+    fn is_clean(&self) -> bool {
+        self.missing == 0 && self.outdated == 0 && self.extra == 0
+    }
+}
+
+impl std::fmt::Display for CacheDiff {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} missing, {} outdated, {} no longer used",
+            self.missing, self.outdated, self.extra
+        )
+    }
+}
+
+fn compare(committed: &Path, fresh: &Path) -> Result<CacheDiff> {
+    let mut diff = CacheDiff::default();
+    let fresh_files = query_files(fresh)?;
+    for file in &fresh_files {
+        let name = file.file_name().expect("query file has a name");
+        let new = fs::read(file).wrap_err_with(|| file.display().to_string())?;
+        match fs::read(committed.join(name)) {
+            Ok(old) if old == new => {}
+            Ok(_) => diff.outdated += 1,
+            Err(_) => diff.missing += 1,
+        }
+    }
+    for old in query_files(committed)? {
+        if !fresh_files.iter().any(|f| f.file_name() == old.file_name()) {
+            diff.extra += 1;
+        }
+    }
+    Ok(diff)
+}
+
+/// A uniquely named directory under the system temp dir, removed (with
+/// everything in it) when dropped — on success and on every error path.
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new() -> Result<Self> {
+        let nanos = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or_default();
+        let dir = std::env::temp_dir().join(format!("fse-prepare-{}-{nanos}", std::process::id()));
+        fs::create_dir_all(&dir).wrap_err_with(|| format!("cannot create {}", dir.display()))?;
+        // sqlx writes the cache only into a directory given as an absolute
+        // path that exists.
+        let dir = dir
+            .canonicalize()
+            .wrap_err_with(|| format!("cannot resolve {}", dir.display()))?;
+        Ok(Self(dir))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
 }
 
 fn query_files(dir: &Path) -> Result<Vec<PathBuf>> {

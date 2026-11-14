@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex};
 
 use actix_web::{App, HttpResponse, http::StatusCode, test, web};
 use full_stack_engine::observability::FseRootSpan;
+use full_stack_engine::rate_limiter::TrustedProxies;
 use tracing::field::{Field, Visit};
 use tracing_actix_web::TracingLogger;
 use tracing_subscriber::Layer;
@@ -306,12 +307,13 @@ async fn unmatched_requests_share_one_route_label() {
     );
 }
 
-/// The client address comes from the rate limiter's proxy-aware resolver: the
-/// *right-most* `X-Forwarded-For` entry, which a client cannot control by
-/// prepending its own. `realip_remote_addr()` — what
-/// `DefaultRootSpanBuilder` uses — would have recorded the spoofed one.
+/// The client address comes from the rate limiter's resolver. By default
+/// (`TRUSTED_PROXIES` unset) that is the TCP peer: an `X-Forwarded-For` from a
+/// client that reached the app directly is whatever it chose to send.
+/// `realip_remote_addr()` — what `DefaultRootSpanBuilder` uses — would have
+/// recorded the spoofed value.
 #[actix_web::test]
-async fn client_address_ignores_a_spoofed_forwarded_for_prefix() {
+async fn client_address_is_the_peer_unless_it_is_a_trusted_proxy() {
     let captured = capture(|| async {
         let app = test::init_service(
             App::new()
@@ -322,6 +324,33 @@ async fn client_address_ignores_a_spoofed_forwarded_for_prefix() {
 
         let req = test::TestRequest::get()
             .uri("/")
+            .peer_addr("198.51.100.20:4000".parse().unwrap())
+            .insert_header(("x-forwarded-for", "9.9.9.9, 203.0.113.7"))
+            .to_request();
+        test::call_service(&app, req).await;
+    })
+    .await;
+
+    assert_eq!(field(&captured, "client.address"), Some("198.51.100.20"));
+}
+
+/// Behind a trusted proxy, the *right-most* `X-Forwarded-For` entry that is
+/// not itself a proxy — what the proxy observed — not the prefix the client
+/// prepended.
+#[actix_web::test]
+async fn client_address_behind_a_trusted_proxy_ignores_a_spoofed_prefix() {
+    let captured = capture(|| async {
+        let app = test::init_service(
+            App::new()
+                .app_data(TrustedProxies::parse("10.0.0.1").unwrap())
+                .wrap(TracingLogger::<FseRootSpan>::new())
+                .route("/", web::get().to(|| async { HttpResponse::Ok().finish() })),
+        )
+        .await;
+
+        let req = test::TestRequest::get()
+            .uri("/")
+            .peer_addr("10.0.0.1:4000".parse().unwrap())
             // The first entry is whatever the client claimed; the last is what
             // the trusted proxy observed.
             .insert_header(("x-forwarded-for", "9.9.9.9, 203.0.113.7"))

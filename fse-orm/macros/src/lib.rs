@@ -2,6 +2,7 @@
 
 use proc_macro::TokenStream;
 
+mod bind;
 mod codegen;
 mod db_enum;
 mod filter;
@@ -55,7 +56,9 @@ fn expand_query(input: TokenStream, mode: find::Mode) -> TokenStream {
 /// `find!(Table, executor, filter [, order_by: ...][, limit: n][, offset: n][, include: [rel, ...]])`
 /// → awaitable, yields `sqlx::Result<Vec<Table>>`. Filter grammar: `all`,
 /// comparisons, `contains`/`starts_with`, `_opt` variants (empty string /
-/// `None` mean "no filter"), `is_null`/`is_not_null`, `&&`, `||`.
+/// `None` mean "no filter"), `is_null`/`is_not_null`, `&&`, `||`. A
+/// comparison value must convert into the column's Rust type
+/// (`fse_orm::IntoColumn`), so a mistyped operand is a compile error.
 ///
 /// `include: [field, ...]` eagerly loads Prisma-style relation fields
 /// (`#[orm(relation = fk)] field: Option<Target>`) via a real SQL JOIN —
@@ -96,7 +99,10 @@ pub fn delete(input: TokenStream) -> TokenStream {
 
 /// `update!(Table, executor, filter; col = value, ...)` → `sqlx::Result<u64>`
 /// (rows updated). json/enum columns get the same conversions the derive
-/// applies.
+/// applies. Every value is converted into its field's Rust type through
+/// `fse_orm::IntoColumn` before it is bound, so a value of the wrong type
+/// (a `String` for an `f64` column) is a compile error — sqlx cannot check
+/// SQLite parameter types itself.
 #[proc_macro]
 pub fn update(input: TokenStream) -> TokenStream {
     let parsed = syn::parse_macro_input!(input as update::UpdateInput);
@@ -113,7 +119,8 @@ pub fn update(input: TokenStream) -> TokenStream {
 /// value, so a default is never reproduced in Rust. Omitting a NOT NULL
 /// column with no default is a compile error. The recognized
 /// auto-increment surrogate key (a lone `id: i64` primary key) can never be
-/// assigned explicitly.
+/// assigned explicitly. Values are type-checked against their fields like
+/// `update!`'s.
 #[proc_macro]
 pub fn insert(input: TokenStream) -> TokenStream {
     let parsed = syn::parse_macro_input!(input as insert::InsertInput);

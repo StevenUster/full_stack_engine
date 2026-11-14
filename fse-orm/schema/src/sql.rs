@@ -128,7 +128,8 @@ pub fn composite_index_sqls(t: &TableDef) -> Vec<String> {
     out
 }
 
-fn composite_index_sql(table: &str, columns: &[String], unique: bool) -> String {
+/// `CREATE [UNIQUE] INDEX` for one struct-level `unique(...)`/`index(...)`.
+pub fn composite_index_sql(table: &str, columns: &[String], unique: bool) -> String {
     format!(
         "CREATE {}INDEX {} ON {} ({});",
         if unique { "UNIQUE " } else { "" },

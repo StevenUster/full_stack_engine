@@ -5,10 +5,20 @@
 //! NOT NULL/UNIQUE, changing a default, FK or CHECK) is emitted as the
 //! standard rebuild dance: create the new shape under a temporary name, copy
 //! the rows across, drop the old table, rename.
+//!
+//! A generated migration must behave the same on a production database as
+//! on an empty development one. So the copy never relies on the data being
+//! convenient: NULLs bound for a NOT NULL column are filled with the default
+//! (or left to a person as a TODO), rows holding an enum value that no
+//! longer exists are a TODO, a new UNIQUE over existing rows says how it can
+//! fail, and the AUTOINCREMENT counter survives the rebuild.
 
 use crate::error::Error;
 use crate::model::{ColumnDef, DefaultValue, Schema, TableDef};
-use crate::sql::{column_sql, composite_index_name, create_table_sql, index_name, quote_ident};
+use crate::sql::{
+    column_sql, composite_index_name, composite_index_sql, create_table_sql, index_name,
+    quote_ident,
+};
 
 #[derive(Debug, Clone)]
 pub struct Migration {
@@ -19,7 +29,10 @@ pub struct Migration {
     /// True when data is lost (dropped tables or columns).
     pub destructive: bool,
     /// True when the generated SQL contains a TODO the user must edit before
-    /// applying (a new NOT NULL column without a default needs a backfill).
+    /// applying: a value only a person can choose (a backfill for a new or
+    /// newly NOT NULL column without a default, what rows holding a removed
+    /// enum value become). Each is an `fse_todo(...)` placeholder, which
+    /// makes the unedited migration fail on every database.
     pub needs_manual_edit: bool,
 }
 
@@ -215,32 +228,73 @@ fn diff_table(
         // everything, so index changes need no separate statements.
         stmts.push(rebuild_table_sql(old, new, needs_manual_edit));
         stmts.extend(crate::sql::index_sqls(new));
-        stmts.extend(crate::sql::composite_index_sqls(new));
+        for cols in &new.composite_uniques {
+            let create = composite_index_sql(&new.name, cols, true);
+            stmts.push(if unique_added.contains(&cols) {
+                format!("{}\n{create}", duplicates_note(&new.name, cols))
+            } else {
+                create
+            });
+        }
+        for cols in &new.composite_indexes {
+            stmts.push(composite_index_sql(&new.name, cols, false));
+        }
         summary.push(format!("rebuild {} ({})", new.name, bits.join(", ")));
     } else {
-        for (from, to) in &renames {
-            // SQLite keeps an index working across a column rename but keeps
-            // its old name; recreate it under the conventional name.
-            if let Some(c) = new.column(to)
-                && c.index
-            {
+        // A column's name on the other side of this migration's renames.
+        let renamed_to = |from: &str| -> String {
+            renames
+                .iter()
+                .find(|(f, _)| f == from)
+                .map_or(from, |(_, t)| t.as_str())
+                .to_string()
+        };
+        let renamed_from = |to: &str| -> String {
+            renames
+                .iter()
+                .find(|(_, t)| t == to)
+                .map_or(to, |(f, _)| f.as_str())
+                .to_string()
+        };
+
+        // 1. Indexes that go away (or change name), first: SQLite refuses to
+        //    DROP COLUMN a column an index still covers ("error in index ...
+        //    after drop column"), and a column removed from the struct takes
+        //    its single-column and composite indexes with it.
+        for oc in old.columns.iter().filter(|c| c.index) {
+            let to = renamed_to(&oc.name);
+            let stays = to == oc.name && new.column(&to).is_some_and(|c| c.index);
+            if !stays {
                 stmts.push(format!(
                     "DROP INDEX IF EXISTS {};",
-                    quote_ident(&index_name(&new.name, from))
+                    quote_ident(&index_name(&new.name, &oc.name))
                 ));
             }
+        }
+        for cols in unique_removed.iter().chain(&index_removed) {
+            stmts.push(format!(
+                "DROP INDEX IF EXISTS {};",
+                quote_ident(&composite_index_name(&new.name, cols))
+            ));
+        }
+        // 2. Renames (SQLite rewrites the remaining indexes' definitions).
+        for (from, to) in &renames {
             stmts.push(format!(
                 "ALTER TABLE {} RENAME COLUMN {} TO {};",
                 quote_ident(&new.name),
                 quote_ident(from),
                 quote_ident(to)
             ));
-            if let Some(c) = new.column(to)
-                && c.index
-            {
-                stmts.push(create_index_sql(&new.name, &c.name));
-            }
         }
+        // 3. Dropped columns, now that nothing indexes them.
+        for c in &dropped {
+            stmts.push(format!(
+                "ALTER TABLE {} DROP COLUMN {};",
+                quote_ident(&new.name),
+                quote_ident(&c.name)
+            ));
+        }
+        // 4. Added columns.
         for c in &added {
             // The foreign key goes inline: SQLite can't add a table
             // constraint to an existing table.
@@ -254,60 +308,24 @@ fn diff_table(
                 quote_ident(&new.name),
                 column_sql(c, false)
             ));
-            if c.index {
+        }
+        // 5. New indexes, over the final columns.
+        for c in new.columns.iter().filter(|c| c.index) {
+            let from = renamed_from(&c.name);
+            let existed = from == c.name && old.column(&from).is_some_and(|oc| oc.index);
+            if !existed {
                 stmts.push(create_index_sql(&new.name, &c.name));
             }
         }
-        for c in &dropped {
-            stmts.push(format!(
-                "ALTER TABLE {} DROP COLUMN {};",
-                quote_ident(&new.name),
-                quote_ident(&c.name)
-            ));
-        }
-        for (c, on) in &index_changes {
-            stmts.push(if *on {
-                create_index_sql(&new.name, &c.name)
-            } else {
-                format!(
-                    "DROP INDEX IF EXISTS {};",
-                    quote_ident(&index_name(&new.name, &c.name))
-                )
-            });
-        }
-        for cols in &unique_removed {
-            stmts.push(format!(
-                "DROP INDEX IF EXISTS {};",
-                quote_ident(&composite_index_name(&new.name, cols))
-            ));
-        }
         for cols in &unique_added {
             stmts.push(format!(
-                "CREATE UNIQUE INDEX {} ON {} ({});",
-                quote_ident(&composite_index_name(&new.name, cols)),
-                quote_ident(&new.name),
-                cols.iter()
-                    .map(|c| quote_ident(c))
-                    .collect::<Vec<_>>()
-                    .join(", "),
-            ));
-        }
-        for cols in &index_removed {
-            stmts.push(format!(
-                "DROP INDEX IF EXISTS {};",
-                quote_ident(&composite_index_name(&new.name, cols))
+                "{}\n{}",
+                duplicates_note(&new.name, cols),
+                composite_index_sql(&new.name, cols, true)
             ));
         }
         for cols in &index_added {
-            stmts.push(format!(
-                "CREATE INDEX {} ON {} ({});",
-                quote_ident(&composite_index_name(&new.name, cols)),
-                quote_ident(&new.name),
-                cols.iter()
-                    .map(|c| quote_ident(c))
-                    .collect::<Vec<_>>()
-                    .join(", "),
-            ));
+            stmts.push(composite_index_sql(&new.name, cols, false));
         }
         summary.push(format!("{}: {}", new.name, bits.join(", ")));
     }
@@ -340,9 +358,57 @@ fn can_add_column(c: &ColumnDef) -> bool {
     c.nullable && !matches!(c.default, Some(DefaultValue::Now)) || constant_default
 }
 
-/// `DROP COLUMN` is refused by SQLite for pk/unique/indexed columns.
+/// `ALTER TABLE ... DROP COLUMN` restrictions that only a rebuild gets
+/// around: SQLite refuses to drop a PRIMARY KEY or UNIQUE column, or one
+/// used in a foreign key. Indexed columns are fine once their indexes are
+/// dropped first, which `diff_table` does.
 fn can_drop_column(c: &ColumnDef) -> bool {
-    !c.primary_key && !c.unique && !c.index
+    !c.primary_key && !c.unique && c.references.is_none()
+}
+
+/// A SQL string literal.
+fn sql_text(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "''"))
+}
+
+fn sql_text_list<'a>(values: impl IntoIterator<Item = &'a String>) -> String {
+    values
+        .into_iter()
+        .map(|v| sql_text(v))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// The value placeholder of a migration that needs a manual edit. A call
+/// to a function that doesn't exist fails when the statement is prepared,
+/// so an unedited migration fails on *every* database — an empty
+/// development one included — instead of passing there and failing on
+/// production rows only.
+fn todo_placeholder(what: &str) -> String {
+    format!("fse_todo({})", sql_text(what))
+}
+
+/// Comment above a statement that makes columns UNIQUE over existing rows:
+/// it fails (rolling the migration back) when rows already share a value,
+/// which an empty development database never shows.
+fn duplicates_note(table: &str, cols: &[String]) -> String {
+    let list = cols
+        .iter()
+        .map(|c| quote_ident(c))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let present = cols
+        .iter()
+        .map(|c| format!("{} IS NOT NULL", quote_ident(c)))
+        .collect::<Vec<_>>()
+        .join(" AND ");
+    format!(
+        "-- {table}({}) becomes UNIQUE: this fails, and the migration rolls back,\n\
+         -- if existing rows share a value. Find them with\n\
+         --   SELECT {list}, COUNT(*) FROM {} WHERE {present} GROUP BY {list} HAVING COUNT(*) > 1;",
+        cols.join(", "),
+        quote_ident(table),
+    )
 }
 
 fn rebuild_table_sql(old: &TableDef, new: &TableDef, needs_manual_edit: &mut bool) -> String {
@@ -354,35 +420,151 @@ fn rebuild_table_sql(old: &TableDef, new: &TableDef, needs_manual_edit: &mut boo
     };
     let create = create_table_sql(&tmp);
 
+    // What a person must decide (a TODO placeholder each) and what they
+    // should know (notes), both rendered above the statements.
+    let mut todos: Vec<String> = Vec::new();
+    let mut notes: Vec<String> = Vec::new();
+
     let cols: Vec<String> = new.columns.iter().map(|c| quote_ident(&c.name)).collect();
     let exprs: Vec<String> = new
         .columns
         .iter()
         .map(|c| {
-            if let Some(from) = &c.renamed_from
-                && old.column(from).is_some()
-            {
-                return quote_ident(from);
+            let source = c
+                .renamed_from
+                .as_deref()
+                .and_then(|from| old.column(from))
+                .or_else(|| old.column(&c.name));
+            let Some(source) = source else {
+                // A new column: its default, NULL, or a backfill.
+                if c.unique && c.default.is_some() {
+                    notes.push(format!(
+                        "-- {table}.{} is new and UNIQUE: every existing row gets its default, so\n\
+                         -- the copy below fails once the table holds two rows.",
+                        c.name
+                    ));
+                }
+                if let Some(d) = &c.default {
+                    return d.sql();
+                }
+                if c.nullable {
+                    return "NULL".into();
+                }
+                *needs_manual_edit = true;
+                todos.push(format!(
+                    "{table}.{}: new NOT NULL column without a default; give existing rows a value",
+                    c.name
+                ));
+                return todo_placeholder(&format!("backfill NOT NULL column {}", c.name));
+            };
+
+            let mut expr = quote_ident(&source.name);
+            // Enum values that disappear: rows still holding one would
+            // violate the new CHECK during the copy. Only a person knows
+            // what they become, so the copy maps them to a placeholder.
+            if let Some(allowed) = c.check_in.as_ref().filter(|v| !v.is_empty()) {
+                let lost = match &source.check_in {
+                    Some(before) => {
+                        let removed: Vec<&String> =
+                            before.iter().filter(|v| !allowed.contains(v)).collect();
+                        (!removed.is_empty()).then(|| {
+                            (
+                                format!("IN ({})", sql_text_list(removed.iter().copied())),
+                                format!(
+                                    "no longer allows {}; map those rows to an allowed value",
+                                    sql_text_list(removed.iter().copied())
+                                ),
+                            )
+                        })
+                    }
+                    // It held arbitrary values before (plain text, another
+                    // type, `#[orm(text)]`): anything outside the set.
+                    None => Some((
+                        format!("NOT IN ({})", sql_text_list(allowed)),
+                        format!(
+                            "is now limited to {}; map rows holding anything else to one of them",
+                            sql_text_list(allowed)
+                        ),
+                    )),
+                };
+                if let Some((condition, why)) = lost {
+                    *needs_manual_edit = true;
+                    todos.push(format!(
+                        "{table}.{}: {why} (or leave them out with a WHERE clause)",
+                        c.name
+                    ));
+                    let placeholder =
+                        todo_placeholder(&format!("value for {} rows outside the enum", c.name));
+                    expr =
+                        format!("CASE WHEN {expr} {condition} THEN {placeholder} ELSE {expr} END");
+                }
             }
-            if old.column(&c.name).is_some() {
-                return quote_ident(&c.name);
+            // Optional → required: NULLs can't be copied into NOT NULL.
+            if source.nullable && !c.nullable {
+                let fill = match &c.default {
+                    Some(d) => d.sql(),
+                    None => {
+                        *needs_manual_edit = true;
+                        todos.push(format!(
+                            "{table}.{}: becomes NOT NULL without a default; give rows where it \
+                             is NULL a value",
+                            c.name
+                        ));
+                        todo_placeholder(&format!("value for {} where it is NULL", c.name))
+                    }
+                };
+                expr = format!("COALESCE({expr}, {fill})");
             }
-            if let Some(d) = &c.default {
-                return d.sql();
+            if c.unique && !source.unique {
+                notes.push(duplicates_note(table, std::slice::from_ref(&source.name)));
             }
-            if c.nullable {
-                return "NULL".into();
-            }
-            *needs_manual_edit = true;
-            format!("NULL /* TODO: backfill NOT NULL column {} */", c.name)
+            expr
         })
         .collect();
 
+    let mut header = String::new();
+    if !todos.is_empty() {
+        header.push_str(
+            "-- TODO: this migration needs a manual edit before it can be applied.\n\
+             -- Replace every fse_todo(...) placeholder below. Until then it fails on\n\
+             -- every database, an empty one included (\"no such function: fse_todo\"),\n\
+             -- instead of passing in development and failing on production rows:\n",
+        );
+        for todo in &todos {
+            header.push_str(&format!("--   - {todo}\n"));
+        }
+    }
+    for note in &notes {
+        header.push_str(note);
+        header.push('\n');
+    }
+    if !header.is_empty() {
+        header.push('\n');
+    }
+
+    // Copying explicit ids leaves the new table's AUTOINCREMENT counter at
+    // the largest surviving id, so the ids of deleted rows would be handed
+    // out again — and a stale link or reference to one would then point at
+    // a different row. Carry the old table's counter over before it is
+    // dropped (RENAME moves the sqlite_sequence entry along).
+    let sequence = if new.auto_id() {
+        format!(
+            "-- Keep the AUTOINCREMENT counter, so ids of deleted rows are never reused.\n\
+             UPDATE sqlite_sequence SET seq = (SELECT MAX(seq) FROM sqlite_sequence WHERE name IN ({lit_table}, {lit_tmp})) WHERE name = {lit_tmp};\n\
+             INSERT INTO sqlite_sequence (name, seq) SELECT {lit_tmp}, seq FROM sqlite_sequence WHERE name = {lit_table} AND NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name = {lit_tmp});\n\n",
+            lit_table = sql_text(table),
+            lit_tmp = sql_text(&tmp_name),
+        )
+    } else {
+        String::new()
+    };
+
     format!(
-        "-- {table}: SQLite cannot express this change with ALTER TABLE, so the\n\
+        "{header}-- {table}: SQLite cannot express this change with ALTER TABLE, so the\n\
          -- table is rebuilt and its rows copied over.\n\
          {create}\n\n\
          INSERT INTO {qtmp} ({})\nSELECT {}\nFROM {qtable};\n\n\
+         {sequence}\
          DROP TABLE {qtable};\n\n\
          ALTER TABLE {qtmp} RENAME TO {qtable};",
         cols.join(", "),

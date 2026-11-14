@@ -44,7 +44,20 @@ Tailwind's `@source`. See [docs/themes.md](../docs/themes.md).
 bun install
 bun run build   # tsc, one-shot
 bun run dev     # tsc --watch
+bun run test    # tsc + bun test
 ```
+
+While Astro renders, the runtime writes Tera delimiters as Unicode
+noncharacters; the integration's middleware (`src/middleware.ts`, dev and
+build) turns them into `{{ }}` / `{% %}` and every other `{{`, `{%`, `{#`
+of the page into literal text (`src/tera.ts`). `set:html` strings are the
+one place a page writes live Tera itself.
+
+`bun run test` builds `fixtures/cases` (one page per construct: nested
+loops, null/undefined comparisons, arithmetic, literal braces) and checks
+the emitted Tera; with `cargo` on the PATH it also renders the templates
+with Tera 1.20 (`test/tera-render`). Every page in `fixtures/cases/errors`
+must fail the build with the message the test names.
 
 This package is standalone — it isn't linked into the starter via a
 workspace. To try local changes in the starter before publishing a new

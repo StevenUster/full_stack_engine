@@ -20,11 +20,23 @@
 //! every limiter here is an `Arc` handed out from a process-wide cache keyed by
 //! call site (see `shared_limiter`). One IP therefore gets one bucket for the
 //! whole process.
+//!
+//! # Who is the client
+//!
+//! The bucket is the TCP peer's address unless that peer is one of the
+//! operator's own reverse proxies, listed in `TRUSTED_PROXIES` (see
+//! [`TrustedProxies`]). Only then are `X-Forwarded-For` / `X-Real-IP` read.
+//! The headers used to be honoured from anyone, so a client that reached
+//! the app port directly chose its own bucket on every request — and with it
+//! an unlimited number of login attempts. Trusting nobody by default means an
+//! app behind a proxy that forgets the setting puts every visitor in the
+//! proxy's one bucket: an outage that is noticed at once, rather than a hole
+//! that is not.
 
 use std::collections::HashMap;
 use std::future::{Ready, ready};
 use std::hash::Hash;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::num::NonZeroU32;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -33,11 +45,12 @@ use std::time::Duration;
 
 use actix_web::body::EitherBody;
 use actix_web::dev::{Service, ServiceRequest, ServiceResponse, Transform, forward_ready};
-use actix_web::http::header::RETRY_AFTER;
-use actix_web::{HttpResponse, HttpResponseBuilder};
+use actix_web::http::header::{HeaderMap, RETRY_AFTER};
+use actix_web::{HttpRequest, HttpResponse, HttpResponseBuilder};
 use governor::clock::{Clock, DefaultClock};
 use governor::state::keyed::DefaultKeyedStateStore;
-use governor::{Quota, RateLimiter};
+use governor::{NotUntil, Quota, RateLimiter};
+use ipnet::IpNet;
 
 /// A keyed limiter. `DefaultKeyedStateStore` is a sharded `DashMap`, so requests
 /// from different addresses don't contend on one lock.
@@ -51,42 +64,160 @@ type Limiter<K> = RateLimiter<K, DefaultKeyedStateStore<K>, DefaultClock>;
 /// a fresh bucket, so pruning can never hand anyone extra allowance.
 const PRUNE_INTERVAL: Duration = Duration::from_mins(1);
 
-/// Extracts the client IP for a request behind a trusted reverse proxy: the
-/// right-most `X-Forwarded-For` entry (the address the proxy accepted the
-/// connection from, so prepended spoofed values are ignored), then `X-Real-IP`,
-/// then the socket peer address. IPv6 is bucketed per `/56` prefix.
+/// The operator's own reverse proxies: the only peers whose `X-Forwarded-For`
+/// and `X-Real-IP` headers are believed. `TRUSTED_PROXIES` in the environment,
+/// validated at boot (see [`crate::config`]).
 ///
-/// Shared with [`crate::observability`], so the `client.address` on a request's
-/// span is the same address the rate limiter keyed on — one answer to "who
-/// made this call" instead of two that disagree behind a proxy.
-pub(crate) fn client_ip(req: &ServiceRequest) -> Result<IpAddr, KeyError> {
-    let forwarded = req
-        .headers()
-        .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.rsplit(',').next())
-        .and_then(|s| s.trim().parse::<IpAddr>().ok());
+/// Empty — the default — trusts nobody: every request is keyed on its TCP peer
+/// address, and forwarding headers are ignored, because from anyone but a
+/// proxy the operator runs they are whatever the client chose to send.
+///
+/// An app behind a reverse proxy **must** list it — the proxy's address, or
+/// the private ranges of the container network when the app port is not
+/// published (`10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,fc00::/7`). Otherwise
+/// every visitor arrives from the proxy's address and shares its one
+/// rate-limit bucket.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TrustedProxies(Arc<[IpNet]>);
 
-    let real_ip = req
-        .headers()
-        .get("x-real-ip")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.trim().parse::<IpAddr>().ok());
-
-    let mut ip = forwarded
-        .or(real_ip)
-        .or_else(|| req.peer_addr().map(|socket| socket.ip()))
-        .ok_or(KeyError("could not determine the client address"))?;
-
-    // Rate-limit IPv6 clients per /56 prefix rather than per address, since a
-    // single customer is often handed a whole prefix.
-    if let IpAddr::V6(ipv6) = ip {
-        let mut octets = ipv6.octets();
-        octets[7..16].fill(0);
-        ip = IpAddr::V6(octets.into());
+impl TrustedProxies {
+    /// Parses a comma-separated list of IP addresses and CIDR ranges, IPv4 or
+    /// IPv6: `10.0.0.0/8, 192.168.1.10, fd00::/8`. Blank entries are skipped,
+    /// so an empty string is the empty list.
+    ///
+    /// # Errors
+    ///
+    /// Every entry that is neither an address nor a range, so a boot reports
+    /// all of them at once.
+    pub fn parse(list: &str) -> Result<Self, Vec<String>> {
+        let mut nets = Vec::new();
+        let mut bad = Vec::new();
+        for entry in list.split(',').map(str::trim).filter(|e| !e.is_empty()) {
+            let parsed = if entry.contains('/') {
+                // `trunc` so `10.0.0.1/8` means what its author meant — and
+                // prints as the range it covers.
+                entry.parse::<IpNet>().ok().map(|net| net.trunc())
+            } else {
+                entry
+                    .parse::<IpAddr>()
+                    .ok()
+                    .map(|ip| IpNet::from(ip.to_canonical()))
+            };
+            match parsed {
+                Some(net) => nets.push(net),
+                None => bad.push(entry.to_string()),
+            }
+        }
+        if bad.is_empty() {
+            Ok(Self(nets.into()))
+        } else {
+            Err(bad)
+        }
     }
 
-    Ok(ip)
+    /// Whether `ip` is one of the trusted proxies. An IPv4-mapped IPv6 peer
+    /// (`::ffff:10.0.0.2`, what a dual-stack socket reports) matches the IPv4
+    /// range it maps to.
+    #[must_use]
+    pub fn contains(&self, ip: IpAddr) -> bool {
+        let ip = ip.to_canonical();
+        self.0.iter().any(|net| net.contains(&ip))
+    }
+
+    /// `true` when no proxy is trusted (the default).
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+/// The client address of a request, as rate limiting and the request span
+/// (`client.address`) see it — one answer to "who made this call" across the
+/// framework.
+///
+/// The TCP peer address, unless the peer is a [`TrustedProxies`] entry (read
+/// from the app data, where the framework puts the boot configuration's). For
+/// a trusted peer, `X-Forwarded-For` is walked from the right — each proxy
+/// appends the address it accepted the connection from — and the first entry
+/// that is not itself a trusted proxy is the client; entries further left were
+/// written by that client and are never reached. Without a usable entry,
+/// `X-Real-IP`, then the peer.
+///
+/// IPv6 clients are bucketed per `/56` prefix rather than per address, since a
+/// single customer is often handed a whole prefix.
+pub(crate) fn client_ip(req: &ServiceRequest) -> Result<IpAddr, KeyError> {
+    client_ip_of(req.request())
+}
+
+/// [`client_ip`] for a handler, which has an [`HttpRequest`].
+pub(crate) fn client_ip_of(req: &HttpRequest) -> Result<IpAddr, KeyError> {
+    let peer = req
+        .peer_addr()
+        .map(|socket| socket.ip().to_canonical())
+        .ok_or(KeyError("could not determine the client address"))?;
+
+    let ip = match req.app_data::<TrustedProxies>() {
+        Some(trusted) if trusted.contains(peer) => {
+            forwarded_client(req.headers(), trusted).unwrap_or(peer)
+        }
+        _ => peer,
+    };
+
+    Ok(bucket(ip))
+}
+
+/// The client a trusted proxy reported, or `None` when it reported nothing
+/// usable. See [`client_ip`].
+fn forwarded_client(headers: &HeaderMap, trusted: &TrustedProxies) -> Option<IpAddr> {
+    // Every `X-Forwarded-For` line, in order: a proxy may add its own line
+    // rather than extend the last one, and the list reads across them.
+    let lines: Vec<_> = headers.get_all("x-forwarded-for").collect();
+    'walk: for line in lines.into_iter().rev() {
+        // A line that is not text was not written by a proxy; stop rather
+        // than step past it into what the client wrote.
+        let Ok(line) = line.to_str() else { break };
+        for hop in line.rsplit(',') {
+            match parse_hop(hop) {
+                Some(ip) if trusted.contains(ip) => {}
+                Some(ip) => return Some(ip),
+                // Garbage where an address belongs: same reasoning.
+                None => break 'walk,
+            }
+        }
+    }
+
+    headers
+        .get("x-real-ip")
+        .and_then(|v| v.to_str().ok())
+        .and_then(parse_hop)
+}
+
+/// One forwarded address: `203.0.113.7`, `2001:db8::1`, `[2001:db8::1]`, or
+/// either with a port (some proxies append `ip:port`).
+fn parse_hop(hop: &str) -> Option<IpAddr> {
+    let hop = hop.trim();
+    let ip = hop
+        .parse::<IpAddr>()
+        .ok()
+        .or_else(|| hop.parse::<SocketAddr>().ok().map(|s| s.ip()))
+        .or_else(|| {
+            hop.strip_prefix('[')
+                .and_then(|h| h.strip_suffix(']'))
+                .and_then(|h| h.parse::<IpAddr>().ok())
+        })?;
+    Some(ip.to_canonical())
+}
+
+/// The bucket an address falls in: itself for IPv4, its `/56` for IPv6.
+fn bucket(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(ipv6) => {
+            let mut octets = ipv6.octets();
+            octets[7..16].fill(0);
+            IpAddr::V6(octets.into())
+        }
+        IpAddr::V4(_) => ip,
+    }
 }
 
 /// A request that cannot be keyed, and so cannot be rate limited.
@@ -120,13 +251,10 @@ pub trait RequestKey: Clone + 'static {
     fn key(&self, req: &ServiceRequest) -> Result<Option<Self::Key>, KeyError>;
 }
 
-/// Keys per client IP, for deployments behind a trusted reverse proxy (the
-/// framework's default, since apps bind `0.0.0.0` and terminate TLS at a proxy).
-/// See `client_ip`.
-///
-/// This assumes a proxy that sets/appends the forwarded headers. If the app is
-/// exposed directly to the internet, those headers are client-controlled; key on
-/// the socket peer address instead.
+/// Keys per client IP: the TCP peer, or — when the peer is one of the
+/// [`TrustedProxies`] — the client that proxy reported. Forwarding headers from
+/// any other peer are ignored, so a client reaching the app directly cannot
+/// pick its own bucket.
 #[derive(Clone, Copy)]
 pub struct ProxyIp;
 
@@ -180,14 +308,14 @@ impl RequestKey for ProxyIpExceptPaths {
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
 /// A limiter plus the pruning bookkeeping that keeps its key store bounded.
-struct Shared<K: RequestKey> {
-    limiter: Limiter<K::Key>,
+struct Shared<Key: Clone + Eq + Hash> {
+    limiter: Limiter<Key>,
     /// Seconds since `start` at which the store was last pruned.
     last_prune: AtomicU64,
     start: std::time::Instant,
 }
 
-impl<K: RequestKey> Shared<K> {
+impl<Key: Clone + Eq + Hash> Shared<Key> {
     fn new(quota: Quota) -> Self {
         Self {
             limiter: RateLimiter::keyed(quota),
@@ -221,7 +349,7 @@ impl<K: RequestKey> Shared<K> {
 /// [`general_rate_limiter`], [`custom_rate_limiter`] or
 /// [`global_rate_limiter`], then `.wrap()` it.
 pub struct RateLimit<K: RequestKey> {
-    shared: Arc<Shared<K>>,
+    shared: Arc<Shared<K::Key>>,
     key: K,
 }
 
@@ -258,7 +386,7 @@ where
 /// The instantiated middleware. Not named by callers.
 pub struct RateLimitService<S, K: RequestKey> {
     service: S,
-    shared: Arc<Shared<K>>,
+    shared: Arc<Shared<K::Key>>,
     key: K,
 }
 
@@ -284,20 +412,10 @@ where
             Ok(None) => Ok(()),
             Ok(Some(key)) => {
                 self.shared.maybe_prune();
-                match self.shared.limiter.check_key(&key) {
-                    Ok(()) => Ok(()),
-                    Err(not_until) => {
-                        // Round up: a `Retry-After: 0` invites an immediate
-                        // retry that is certain to be refused again.
-                        let wait = not_until
-                            .wait_time_from(DefaultClock::default().now())
-                            .as_secs()
-                            .saturating_add(1);
-                        let mut response = HttpResponse::TooManyRequests();
-                        response.insert_header((RETRY_AFTER, wait.to_string()));
-                        Err(refuse(response, "Too many requests".to_string()))
-                    }
-                }
+                self.shared
+                    .limiter
+                    .check_key(&key)
+                    .map_err(|not_until| too_many_requests(&not_until))
             }
         };
 
@@ -317,6 +435,81 @@ fn refuse(mut builder: HttpResponseBuilder, message: String) -> HttpResponse {
     builder
         .content_type("text/plain; charset=utf-8")
         .body(message)
+}
+
+/// The `429` for an exhausted bucket, saying when to come back.
+fn too_many_requests(not_until: &NotUntil<<DefaultClock as Clock>::Instant>) -> HttpResponse {
+    // Round up: a `Retry-After: 0` invites an immediate retry that is certain
+    // to be refused again.
+    let wait = not_until
+        .wait_time_from(DefaultClock::default().now())
+        .as_secs()
+        .saturating_add(1);
+    let mut response = HttpResponse::TooManyRequests();
+    response.insert_header((RETRY_AFTER, wait.to_string()));
+    refuse(response, "Too many requests".to_string())
+}
+
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+// Per-account limits, checked in a handler
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+/// The longest account name kept as a key. An email address is at most 254
+/// characters; anything longer is cut, so a client cannot make one bucket
+/// cost kilobytes.
+const MAX_ACCOUNT_KEY_BYTES: usize = 320;
+
+/// One bucket per (client address, account name) — e.g. per IP and email
+/// address on the login form, so guessing one account's password from one
+/// address stays slow even where the per-IP limit has to be generous enough
+/// for a whole NAT (an event's Wi-Fi) to sign in at once.
+///
+/// Checked inside the handler rather than as middleware, because the account
+/// is in the form body, which middleware cannot read without buffering every
+/// request. Keyed per address as well as per account so a stranger cannot
+/// lock a user out by spending that user's attempts from elsewhere.
+///
+/// Process-wide (a `static`), like every limiter here.
+pub(crate) struct AccountLimit(Shared<(IpAddr, String)>);
+
+impl AccountLimit {
+    /// `burst` attempts at once, then one more every `seconds_per_request`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if either argument is zero (see [`quota_every`]).
+    pub(crate) fn every(seconds_per_request: u64, burst: u32) -> Self {
+        Self(Shared::new(quota_every(seconds_per_request, burst)))
+    }
+
+    /// Takes one attempt at `account` for this client: `None` when it may go
+    /// ahead, otherwise the response to send instead — a `429` with
+    /// `Retry-After`, or a `500` when the request has no client address at all
+    /// (rejected, never waved through; see [`KeyError`]).
+    ///
+    /// `account` should already be normalized (`text::normalize_email`), or
+    /// `Anna@…` and `anna@…` are two buckets.
+    pub(crate) fn refusal(&self, req: &HttpRequest, account: &str) -> Option<HttpResponse> {
+        let ip = match client_ip_of(req) {
+            Ok(ip) => ip,
+            Err(KeyError(reason)) => {
+                return Some(refuse(
+                    HttpResponse::InternalServerError(),
+                    format!("rate limiting: {reason}"),
+                ));
+            }
+        };
+        let mut end = account.len().min(MAX_ACCOUNT_KEY_BYTES);
+        while !account.is_char_boundary(end) {
+            end -= 1;
+        }
+        self.0.maybe_prune();
+        self.0
+            .limiter
+            .check_key(&(ip, account[..end].to_string()))
+            .err()
+            .map(|not_until| too_many_requests(&not_until))
+    }
 }
 
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -360,10 +553,10 @@ fn quota_per_second(per_second: u64, burst: u32) -> Quota {
 /// own buckets and the effective per-IP limit would be multiplied by the worker
 /// count. Keyed by call site *and* rate, so distinct endpoints keep separate
 /// buckets while every worker shares one per endpoint.
-fn shared_limiter<K: RequestKey>(
+fn shared_limiter<Key: Clone + Eq + Hash + Send + Sync + 'static>(
     caller: &'static std::panic::Location<'static>,
     quota: Quota,
-) -> Arc<Shared<K>> {
+) -> Arc<Shared<Key>> {
     type Cache = Mutex<HashMap<CacheKey, Arc<dyn std::any::Any + Send + Sync>>>;
     // Call site plus rate, so two endpoints never share allowance even when
     // they ask for the same numbers.
@@ -386,15 +579,15 @@ fn shared_limiter<K: RequestKey>(
     let entry = cache
         .entry(cache_key)
         .or_insert_with(|| {
-            Arc::new(Shared::<K>::new(quota)) as Arc<dyn std::any::Any + Send + Sync>
+            Arc::new(Shared::<Key>::new(quota)) as Arc<dyn std::any::Any + Send + Sync>
         })
         .clone();
     drop(cache);
 
     // The downcast cannot fail: the cache key includes the call site, and one
-    // call site always constructs the same `K`.
+    // call site always constructs the same key type.
     entry
-        .downcast::<Shared<K>>()
+        .downcast::<Shared<Key>>()
         .expect("one call site always uses one key type")
 }
 
@@ -438,8 +631,14 @@ pub fn global_rate_limiter(
     }
 }
 
-/// Rate limiter for authentication endpoints (login, register): one request per
-/// 10 seconds per client. Enforced process-wide.
+/// Rate limiter for authentication-like endpoints: one request per 10 seconds
+/// per client address. Enforced process-wide.
+///
+/// Strict, and therefore shared badly: everyone behind one NAT (an event's
+/// Wi-Fi, an office) is one client address and gets one request per 10
+/// seconds between them. The built-in auth module no longer uses it for that
+/// reason — it pairs a NAT-tolerant per-address limit with a per-account one
+/// (see `auth_module`).
 ///
 /// # Panics
 ///
@@ -505,54 +704,284 @@ mod tests {
         assert!(!path_has_prefix("/foo", "/api"));
     }
 
+    fn proxies(list: &str) -> TrustedProxies {
+        TrustedProxies::parse(list).unwrap()
+    }
+
+    fn ip(addr: &str) -> IpAddr {
+        addr.parse().unwrap()
+    }
+
+    /// What `client_ip` resolves for a request from `peer` (a socket address)
+    /// carrying `headers`, with `trusted` in the app data — where the
+    /// framework puts the boot configuration's `TRUSTED_PROXIES`. Headers are
+    /// appended, so a name given twice is two header lines.
+    fn resolve(peer: &str, trusted: Option<&TrustedProxies>, headers: &[(&str, &str)]) -> IpAddr {
+        let mut req = TestRequest::default().peer_addr(peer.parse().unwrap());
+        if let Some(trusted) = trusted {
+            req = req.app_data(trusted.clone());
+        }
+        for (name, value) in headers {
+            req = req.append_header((*name, *value));
+        }
+        client_ip(&req.to_srv_request()).unwrap()
+    }
+
     #[test]
-    fn client_ip_ignores_spoofed_forwarded_entries() {
-        // A client can prepend arbitrary values to X-Forwarded-For; only the
-        // right-most entry (appended by the trusted proxy) is used.
-        let req = TestRequest::default()
-            .insert_header(("X-Forwarded-For", "6.6.6.6, 203.0.113.7"))
-            .to_srv_request();
+    fn without_trusted_proxies_the_peer_is_the_client() {
+        // The default. A client reaching the app directly used to pick its
+        // own bucket on every request by sending a new `X-Forwarded-For`.
+        let spoofed = [("X-Forwarded-For", "6.6.6.6"), ("X-Real-IP", "7.7.7.7")];
+        assert_eq!(resolve("198.51.100.20:4000", None, &spoofed), ip("198.51.100.20"));
         assert_eq!(
-            client_ip(&req).unwrap(),
-            "203.0.113.7".parse::<IpAddr>().unwrap()
+            resolve("198.51.100.20:4000", Some(&TrustedProxies::default()), &spoofed),
+            ip("198.51.100.20")
         );
     }
 
     #[test]
-    fn client_ip_falls_back_to_real_ip_then_peer() {
-        let req = TestRequest::default()
-            .insert_header(("X-Real-IP", "198.51.100.4"))
-            .to_srv_request();
+    fn forwarding_headers_from_an_untrusted_peer_are_ignored() {
+        // A proxy is configured, but this request did not come through it.
+        let trusted = proxies("10.0.0.0/8");
+        let spoofed = [("X-Forwarded-For", "6.6.6.6"), ("X-Real-IP", "7.7.7.7")];
         assert_eq!(
-            client_ip(&req).unwrap(),
-            "198.51.100.4".parse::<IpAddr>().unwrap()
+            resolve("203.0.113.50:4000", Some(&trusted), &spoofed),
+            ip("203.0.113.50")
         );
+    }
 
-        let req = TestRequest::default()
-            .peer_addr("192.0.2.9:4711".parse().unwrap())
-            .to_srv_request();
+    #[test]
+    fn a_trusted_proxy_reports_the_client_it_saw() {
+        // The client prepended `6.6.6.6`; the proxy appended what it saw.
+        let trusted = proxies("10.0.0.1");
         assert_eq!(
-            client_ip(&req).unwrap(),
-            "192.0.2.9".parse::<IpAddr>().unwrap()
+            resolve(
+                "10.0.0.1:4000",
+                Some(&trusted),
+                &[("X-Forwarded-For", "6.6.6.6, 203.0.113.7")]
+            ),
+            ip("203.0.113.7")
+        );
+    }
+
+    #[test]
+    fn a_chain_of_trusted_proxies_is_walked_from_the_right() {
+        // CDN edge (192.0.2.10) -> load balancer (10.0.0.5) -> ingress
+        // (10.0.0.2, the peer). The client is the first untrusted hop from the
+        // right; `6.6.6.6` is what it claimed and is never reached.
+        let trusted = proxies("10.0.0.0/8, 192.0.2.10");
+        assert_eq!(
+            resolve(
+                "10.0.0.2:4000",
+                Some(&trusted),
+                &[(
+                    "X-Forwarded-For",
+                    "6.6.6.6, 203.0.113.9, 192.0.2.10, 10.0.0.5"
+                )]
+            ),
+            ip("203.0.113.9")
+        );
+        // The same chain spread over several header lines reads the same.
+        assert_eq!(
+            resolve(
+                "10.0.0.2:4000",
+                Some(&trusted),
+                &[
+                    ("X-Forwarded-For", "6.6.6.6, 203.0.113.9"),
+                    ("X-Forwarded-For", "192.0.2.10, 10.0.0.5"),
+                ]
+            ),
+            ip("203.0.113.9")
+        );
+    }
+
+    #[test]
+    fn a_trusted_peer_falls_back_to_real_ip_then_to_itself() {
+        let trusted = proxies("10.0.0.0/8");
+        let peer = "10.0.0.1:4000";
+        assert_eq!(
+            resolve(peer, Some(&trusted), &[("X-Real-IP", "198.51.100.4")]),
+            ip("198.51.100.4")
+        );
+        // Every forwarded hop is a trusted proxy: nothing to report from it.
+        assert_eq!(
+            resolve(
+                peer,
+                Some(&trusted),
+                &[("X-Forwarded-For", "10.0.0.7"), ("X-Real-IP", "198.51.100.4")]
+            ),
+            ip("198.51.100.4")
+        );
+        assert_eq!(resolve(peer, Some(&trusted), &[]), ip("10.0.0.1"));
+    }
+
+    #[test]
+    fn garbage_in_the_chain_stops_the_walk() {
+        // Stepping past an entry no proxy would write could only lead into
+        // what the client wrote.
+        let trusted = proxies("10.0.0.0/8");
+        assert_eq!(
+            resolve(
+                "10.0.0.1:4000",
+                Some(&trusted),
+                &[("X-Forwarded-For", "6.6.6.6, unknown, 10.0.0.3")]
+            ),
+            ip("10.0.0.1")
+        );
+    }
+
+    #[test]
+    fn forwarded_entries_may_carry_ports_and_brackets() {
+        let trusted = proxies("10.0.0.1");
+        let via_proxy = |xff: &str| {
+            resolve(
+                "10.0.0.1:4000",
+                Some(&trusted),
+                &[("X-Forwarded-For", xff)],
+            )
+        };
+        assert_eq!(via_proxy("203.0.113.7:4711"), ip("203.0.113.7"));
+        assert_eq!(via_proxy("[2001:db8::1]:443"), ip("2001:db8::"));
+        assert_eq!(via_proxy("[2001:db8::1]"), ip("2001:db8::"));
+    }
+
+    #[test]
+    fn ipv4_mapped_peers_match_ipv4_ranges() {
+        // What a dual-stack socket reports for an IPv4 connection.
+        let trusted = proxies("10.0.0.0/8");
+        assert_eq!(
+            resolve(
+                "[::ffff:10.0.0.1]:4000",
+                Some(&trusted),
+                &[("X-Forwarded-For", "203.0.113.7")]
+            ),
+            ip("203.0.113.7")
+        );
+        // And an untrusted one is keyed as the IPv4 address it is.
+        assert_eq!(
+            resolve("[::ffff:198.51.100.1]:4000", Some(&trusted), &[]),
+            ip("198.51.100.1")
         );
     }
 
     #[test]
     fn client_ip_buckets_ipv6_per_56_prefix() {
-        let ip_for = |addr: &str| {
-            let req = TestRequest::default()
-                .insert_header(("X-Real-IP", addr))
-                .to_srv_request();
-            client_ip(&req).unwrap()
-        };
-
+        let direct = |addr: &str| resolve(&format!("[{addr}]:4000"), None, &[]);
         // Same /56: one customer prefix maps to one bucket.
         assert_eq!(
-            ip_for("2001:db8:1:100::1"),
-            ip_for("2001:db8:1:1ff:aaaa:bbbb:cccc:dddd")
+            direct("2001:db8:1:100::1"),
+            direct("2001:db8:1:1ff:aaaa:bbbb:cccc:dddd")
         );
         // Different /56 prefixes stay separate buckets.
-        assert_ne!(ip_for("2001:db8:1:100::1"), ip_for("2001:db8:2:100::1"));
+        assert_ne!(direct("2001:db8:1:100::1"), direct("2001:db8:2:100::1"));
+
+        // The same holds for a client reported by a trusted proxy.
+        let trusted = proxies("fd00::/8");
+        let forwarded = |addr: &str| {
+            resolve(
+                "[fd00::1]:4000",
+                Some(&trusted),
+                &[("X-Forwarded-For", addr)],
+            )
+        };
+        assert_eq!(
+            forwarded("2001:db8:1:100::1"),
+            forwarded("2001:db8:1:1ff::2")
+        );
+    }
+
+    #[test]
+    fn a_request_without_a_peer_cannot_be_keyed() {
+        // Not even from headers: with no peer there is no telling whether
+        // they came from a trusted proxy.
+        let req = TestRequest::default()
+            .app_data(proxies("10.0.0.0/8"))
+            .insert_header(("X-Forwarded-For", "203.0.113.7"))
+            .to_srv_request();
+        assert!(client_ip(&req).is_err());
+    }
+
+    /// The trust list reaches app-level middleware from `App::app_data`,
+    /// where the framework registers it — the global rate limiter is the
+    /// outermost layer, so it must see it too.
+    #[actix_web::test]
+    async fn the_rate_limiter_keys_on_the_resolved_client() {
+        let app = actix_test::init_service(
+            App::new()
+                .app_data(proxies("10.0.0.1"))
+                .wrap(custom_rate_limiter(3600, 1))
+                .route(
+                    "/",
+                    web::get().to(|| async { HttpResponse::Ok().body("ok") }),
+                ),
+        )
+        .await;
+        let call = |peer: &str, xff: &str| {
+            actix_test::call_service(
+                &app,
+                TestRequest::get()
+                    .uri("/")
+                    .peer_addr(peer.parse().unwrap())
+                    .insert_header(("X-Forwarded-For", xff.to_string()))
+                    .to_request(),
+            )
+        };
+
+        // Through the proxy: one bucket per reported client.
+        assert_eq!(call("10.0.0.1:1", "203.0.113.1").await.status(), StatusCode::OK);
+        assert_eq!(call("10.0.0.1:1", "203.0.113.2").await.status(), StatusCode::OK);
+        assert_eq!(
+            call("10.0.0.1:1", "203.0.113.1").await.status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
+
+        // Directly: a fresh header buys no fresh bucket.
+        assert_eq!(call("198.51.100.1:1", "203.0.113.3").await.status(), StatusCode::OK);
+        assert_eq!(
+            call("198.51.100.1:1", "203.0.113.4").await.status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
+    }
+
+    #[test]
+    fn account_limits_are_per_client_and_account() {
+        let limit = AccountLimit::every(3600, 2);
+        let from = |peer: &str| {
+            TestRequest::default()
+                .peer_addr(peer.parse().unwrap())
+                .to_http_request()
+        };
+        let alice = from("203.0.113.40:1");
+        assert!(limit.refusal(&alice, "anna@example.com").is_none());
+        assert!(limit.refusal(&alice, "anna@example.com").is_none());
+        let refused = limit
+            .refusal(&alice, "anna@example.com")
+            .expect("the third attempt is refused");
+        assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(refused.headers().contains_key(RETRY_AFTER));
+
+        // Another account from the same address, and the same account from
+        // another address, are their own buckets — so nobody can lock Anna
+        // out from elsewhere.
+        assert!(limit.refusal(&alice, "ben@example.com").is_none());
+        assert!(
+            limit
+                .refusal(&from("203.0.113.41:1"), "anna@example.com")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn account_keys_are_capped_without_splitting_a_character() {
+        let limit = AccountLimit::every(3600, 1);
+        let req = TestRequest::default()
+            .peer_addr("203.0.113.42:1".parse().unwrap())
+            .to_http_request();
+        // Multi-byte characters straddling the cap must not panic, and two
+        // names identical up to the cap are one bucket.
+        let long = "é".repeat(400);
+        assert!(limit.refusal(&req, &format!("{long}a")).is_none());
+        assert!(limit.refusal(&req, &format!("{long}b")).is_some());
     }
 
     #[test]
@@ -720,7 +1149,7 @@ mod tests {
         let quota = Quota::with_period(Duration::from_millis(20))
             .unwrap()
             .allow_burst(NonZeroU32::new(1).unwrap());
-        let shared = Shared::<ProxyIp>::new(quota);
+        let shared = Shared::<IpAddr>::new(quota);
 
         for octet in 0..50u8 {
             let ip: IpAddr = format!("203.0.113.{octet}").parse().unwrap();

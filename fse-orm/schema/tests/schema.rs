@@ -258,7 +258,15 @@ fn new_not_null_column_without_default_needs_manual_backfill() {
     .unwrap()
     .unwrap();
     assert!(m.needs_manual_edit);
-    assert!(m.sql.contains("/* TODO: backfill NOT NULL column sku */"));
+    assert!(m.sql.contains("fse_todo('backfill NOT NULL column sku')"));
+    assert!(
+        m.sql
+            .starts_with("-- TODO: this migration needs a manual edit")
+    );
+    assert!(
+        m.sql
+            .contains("products.sku: new NOT NULL column without a default")
+    );
 }
 
 #[test]
@@ -290,6 +298,9 @@ fn enum_value_change_rebuilds_with_new_check() {
         m.sql
             .contains("CHECK (\"status\" IN ('draft', 'published', 'archived', 'discontinued'))")
     );
+    // Only values were added: every existing row still fits, no edit needed.
+    assert!(!m.needs_manual_edit);
+    assert!(!m.sql.contains("fse_todo"));
 }
 
 #[test]
@@ -397,10 +408,15 @@ pub struct Registration {
         m.sql,
         "DROP INDEX IF EXISTS \"idx_registrations_user_id_run_id\";\n"
     );
+    // Adding it to an existing table says how it can fail on real data.
     let back = diff_schemas(&without, &schema).unwrap().unwrap();
     assert_eq!(
         back.sql,
-        "CREATE UNIQUE INDEX \"idx_registrations_user_id_run_id\" ON \"registrations\" (\"user_id\", \"run_id\");\n"
+        "-- registrations(user_id, run_id) becomes UNIQUE: this fails, and the migration rolls back,\n\
+         -- if existing rows share a value. Find them with\n\
+         --   SELECT \"user_id\", \"run_id\", COUNT(*) FROM \"registrations\" WHERE \"user_id\" IS NOT NULL \
+         AND \"run_id\" IS NOT NULL GROUP BY \"user_id\", \"run_id\" HAVING COUNT(*) > 1;\n\
+         CREATE UNIQUE INDEX \"idx_registrations_user_id_run_id\" ON \"registrations\" (\"user_id\", \"run_id\");\n"
     );
 }
 
@@ -562,4 +578,224 @@ fn schema_merge_adds_module_tables_and_rejects_conflicts() {
     )]);
     let err = app.merge(module_again, "fse-module-erp").unwrap_err();
     assert!(err.message.contains("fse-module-erp"), "{err}");
+}
+
+fn diff_v1_to(new_product: &str) -> fse_schema::Migration {
+    diff_schemas(
+        &v1(),
+        &schema_of(&[("event.rs", EVENT), ("product.rs", new_product)]),
+    )
+    .unwrap()
+    .unwrap()
+}
+
+#[test]
+fn optional_to_required_with_a_default_fills_the_nulls() {
+    let new_src = PRODUCT_V1.replace(
+        "pub description: Option<String>,",
+        "#[orm(default = \"\")]\n    pub description: String,",
+    );
+    let m = diff_v1_to(&new_src);
+    // NULLs in existing rows would violate NOT NULL during the copy.
+    assert!(m.sql.contains("COALESCE(\"description\", '')"), "{}", m.sql);
+    assert!(!m.needs_manual_edit);
+}
+
+#[test]
+fn optional_to_required_without_a_default_needs_manual_edit() {
+    let new_src = PRODUCT_V1.replace(
+        "pub description: Option<String>,",
+        "pub description: String,",
+    );
+    let m = diff_v1_to(&new_src);
+    assert!(m.needs_manual_edit);
+    assert!(
+        m.sql.contains(
+            "COALESCE(\"description\", fse_todo('value for description where it is NULL'))"
+        ),
+        "{}",
+        m.sql
+    );
+    assert!(
+        m.sql
+            .contains("products.description: becomes NOT NULL without a default")
+    );
+}
+
+#[test]
+fn removed_enum_value_needs_manual_edit() {
+    // `Archived` renamed to `Retired`: rows holding 'archived' fail the new
+    // CHECK, and only a person knows they become 'retired'.
+    let new_src = PRODUCT_V1.replace("Archived,", "Retired,");
+    let m = diff_v1_to(&new_src);
+    assert!(m.needs_manual_edit);
+    assert!(
+        m.sql.contains(
+            "CASE WHEN \"status\" IN ('archived') THEN fse_todo('value for status rows outside the enum') \
+             ELSE \"status\" END"
+        ),
+        "{}",
+        m.sql
+    );
+    assert!(
+        m.sql
+            .contains("products.status: no longer allows 'archived'")
+    );
+}
+
+#[test]
+fn text_column_becoming_an_enum_needs_manual_edit() {
+    let old = schema_of(&[(
+        "item.rs",
+        "#[derive(Table)]\npub struct Item {\n    pub id: i64,\n    pub kind: String,\n}\n",
+    )]);
+    let new = schema_of(&[(
+        "item.rs",
+        "#[derive(DbEnum)]\npub enum Kind {\n    Small,\n    Large,\n}\n\
+         #[derive(Table)]\npub struct Item {\n    pub id: i64,\n    pub kind: Kind,\n}\n",
+    )]);
+    let m = diff_schemas(&old, &new).unwrap().unwrap();
+    assert!(m.needs_manual_edit);
+    assert!(
+        m.sql
+            .contains("CASE WHEN \"kind\" NOT IN ('small', 'large') THEN fse_todo(")
+    );
+}
+
+#[test]
+fn newly_unique_column_explains_how_it_can_fail() {
+    let new_src = PRODUCT_V1.replace("pub name: String,", "#[orm(unique)]\n    pub name: String,");
+    let m = diff_v1_to(&new_src);
+    assert!(
+        m.sql
+            .contains("-- products(name) becomes UNIQUE: this fails")
+    );
+    assert!(m.sql.contains(
+        "SELECT \"name\", COUNT(*) FROM \"products\" WHERE \"name\" IS NOT NULL GROUP BY \"name\" HAVING COUNT(*) > 1;"
+    ));
+    assert!(!m.needs_manual_edit);
+}
+
+#[test]
+fn rebuild_keeps_the_autoincrement_counter() {
+    let new_src = PRODUCT_V1.replace("pub name: String,", "#[orm(unique)]\n    pub name: String,");
+    let m = diff_v1_to(&new_src);
+    let copy = m.sql.find("INSERT INTO \"products_new\"").unwrap();
+    let carry = m
+        .sql
+        .find("UPDATE sqlite_sequence SET seq = (SELECT MAX(seq) FROM sqlite_sequence WHERE name IN ('products', 'products_new')) WHERE name = 'products_new';")
+        .expect("counter carried over");
+    let drop = m.sql.find("DROP TABLE \"products\";").unwrap();
+    assert!(copy < carry && carry < drop, "{}", m.sql);
+    assert!(m.sql.contains(
+        "INSERT INTO sqlite_sequence (name, seq) SELECT 'products_new', seq FROM sqlite_sequence \
+         WHERE name = 'products' AND NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name = 'products_new');"
+    ));
+
+    // A table without the surrogate id has no counter to carry.
+    let old = schema_of(&[(
+        "tag.rs",
+        "#[derive(Table)]\npub struct Tag {\n    #[orm(primary_key)]\n    pub code: String,\n    pub label: String,\n}\n",
+    )]);
+    let new = schema_of(&[(
+        "tag.rs",
+        "#[derive(Table)]\npub struct Tag {\n    #[orm(primary_key)]\n    pub code: String,\n    #[orm(unique)]\n    pub label: String,\n}\n",
+    )]);
+    let m = diff_schemas(&old, &new).unwrap().unwrap();
+    assert!(m.sql.contains("CREATE TABLE \"tags_new\""));
+    assert!(!m.sql.contains("sqlite_sequence"));
+}
+
+const REGISTRATION: &str = r#"
+#[derive(Table)]
+pub struct Run {
+    pub id: i64,
+}
+
+#[derive(Table)]
+#[orm(unique(user_id, run_id))]
+pub struct Registration {
+    pub id: i64,
+    pub user_id: i64,
+    #[orm(references(Run, on_delete = cascade))]
+    pub run_id: i64,
+    pub note: Option<String>,
+}
+"#;
+
+#[test]
+fn dropping_a_foreign_key_column_rebuilds() {
+    // SQLite refuses `DROP COLUMN` on a column used in a foreign key.
+    let old = schema_of(&[("registration.rs", REGISTRATION)]);
+    let new_src = REGISTRATION
+        .replace("#[orm(unique(user_id, run_id))]\n", "")
+        .replace(
+            "    #[orm(references(Run, on_delete = cascade))]\n    pub run_id: i64,\n",
+            "",
+        );
+    let m = diff_schemas(&old, &schema_of(&[("registration.rs", &new_src)]))
+        .unwrap()
+        .unwrap();
+    assert!(
+        m.sql.contains("CREATE TABLE \"registrations_new\""),
+        "{}",
+        m.sql
+    );
+    assert!(!m.sql.contains("DROP COLUMN"));
+    assert!(!m.sql.contains("idx_registrations_user_id_run_id"));
+    assert!(m.destructive);
+}
+
+#[test]
+fn dropping_an_indexed_column_drops_its_indexes_first() {
+    // The column of a composite unique: DROP INDEX must precede DROP COLUMN
+    // ("error in index ... after drop column" otherwise).
+    let old_src = REGISTRATION.replace("unique(user_id, run_id)", "unique(user_id, note)");
+    let old = schema_of(&[("registration.rs", &old_src)]);
+    let new_src = REGISTRATION
+        .replace("#[orm(unique(user_id, run_id))]\n", "")
+        .replace("    pub note: Option<String>,\n", "");
+    let m = diff_schemas(&old, &schema_of(&[("registration.rs", &new_src)]))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        m.sql,
+        "DROP INDEX IF EXISTS \"idx_registrations_user_id_note\";\n\n\
+         ALTER TABLE \"registrations\" DROP COLUMN \"note\";\n"
+    );
+
+    // A single-column index: same order, no rebuild.
+    let indexed = schema_of(&[(
+        "account.rs",
+        "#[derive(Table)]\npub struct Account {\n    pub id: i64,\n    #[orm(index)]\n    pub team_id: i64,\n}\n",
+    )]);
+    let without = schema_of(&[(
+        "account.rs",
+        "#[derive(Table)]\npub struct Account {\n    pub id: i64,\n}\n",
+    )]);
+    let m = diff_schemas(&indexed, &without).unwrap().unwrap();
+    assert_eq!(
+        m.sql,
+        "DROP INDEX IF EXISTS \"idx_accounts_team_id\";\n\n\
+         ALTER TABLE \"accounts\" DROP COLUMN \"team_id\";\n"
+    );
+}
+
+#[test]
+fn renaming_a_column_while_indexing_it_creates_one_index() {
+    let old = schema_of(&[(
+        "account.rs",
+        "#[derive(Table)]\npub struct Account {\n    pub id: i64,\n    pub team: i64,\n}\n",
+    )]);
+    let new = schema_of(&[(
+        "account.rs",
+        "#[derive(Table)]\npub struct Account {\n    pub id: i64,\n    \
+         #[orm(index, renamed_from = \"team\")]\n    pub team_id: i64,\n}\n",
+    )]);
+    let m = diff_schemas(&old, &new).unwrap().unwrap();
+    assert_eq!(
+        m.sql,
+        "ALTER TABLE \"accounts\" RENAME COLUMN \"team\" TO \"team_id\";\n\n\
+         CREATE INDEX \"idx_accounts_team_id\" ON \"accounts\" (\"team_id\");\n"
+    );
 }

@@ -89,8 +89,11 @@ with one message listing every problem; `cargo test` catches them first.
   nor admin metadata; foreign keys can't point at rows the user can't see.
 - Parameterized SQL only (the ORM); autoescaped templates; per-request CSP
   nonce; hardened headers; `HttpOnly` + `SameSite=Strict` + `Secure` session
-  cookies (the CSRF defence); Argon2; per-IP rate limits; revocable
-  sessions; configuration validated at boot; secrets unloggable.
+  cookies (the CSRF defence); Argon2 off the async workers; per-IP and
+  per-account rate limits (forwarding headers believed only from
+  `TRUSTED_PROXIES`); revocable sessions, revoked on logout; single-use
+  email tokens stored hashed; configuration validated at boot; secrets
+  unloggable.
 - Tests run the production stack (`testing::TestApp`), so what a test sees
   is what a user gets.
 

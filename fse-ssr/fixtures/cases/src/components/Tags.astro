@@ -1,0 +1,13 @@
+---
+// A loop rendered by a child component inside its parent's loop: it renders
+// after the parent's `.map` returned, and must still get its own variable.
+import type { Ssr, SsrValue } from "fse-ssr/ssr";
+
+interface Props {
+  row: Ssr<{ title: string; tags: { name: string }[] }>;
+  index: SsrValue<number>;
+}
+const { row, index } = Astro.props;
+---
+
+{row.tags.map((tag, j) => <span>{index}.{j} {tag.name} of {row.title};</span>)}

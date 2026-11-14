@@ -43,7 +43,8 @@
 //! 2. The default builder takes the client IP from
 //!    `realip_remote_addr()`, which trusts the *left-most* `X-Forwarded-For`
 //!    entry and is therefore client-spoofable. [`FseRootSpan`] reuses
-//!    `rate_limiter::client_ip`, which reads the right-most entry.
+//!    `rate_limiter::client_ip`: the TCP peer, or — only when the peer is one
+//!    of the `TRUSTED_PROXIES` — the client that proxy reported.
 //!
 //! # What is deliberately never recorded
 //!
@@ -866,8 +867,8 @@ fn header(request: &ServiceRequest, name: &str) -> String {
         .to_string()
 }
 
-/// The client address, resolved the same proxy-aware way the rate limiter
-/// resolves it (right-most `X-Forwarded-For`, so a prepended spoofed value is
+/// The client address, resolved the same way the rate limiter resolves it
+/// (forwarding headers only from a trusted proxy, so a spoofed value is
 /// ignored) — one definition of "who is calling" across the framework.
 fn client_address(request: &ServiceRequest) -> String {
     crate::rate_limiter::client_ip(request)

@@ -3,14 +3,27 @@ use actix_web::{
     Error, FromRequest, HttpRequest, HttpResponse, dev::Payload, http::header::LOCATION,
 };
 use argon2::Config;
+use base64::Engine as _;
 use jsonwebtoken::{DecodingKey, EncodingKey, Header, Validation, decode, encode};
 use rand::{RngCore, rng};
 
-use std::sync::OnceLock;
+use std::fmt::Write as _;
+use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+// Passwords
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
 /// Hashes `password` with Argon2 and a fresh random 16-byte salt.
+///
+/// **Blocking**: tens of milliseconds of CPU and 19 MiB of memory (Argon2id,
+/// m=19456 KiB, t=2). In a request handler or any other async code use
+/// [`hash_password_async`], which runs this on the blocking pool — called
+/// inline it stalls every other connection of the actix worker for as long.
+/// This one is for synchronous code: the `--hash-password` CLI flag, a
+/// build script, a test.
 ///
 /// # Errors
 ///
@@ -25,9 +38,103 @@ pub fn hash_password(password: &str) -> Result<String, argon2::Error> {
     Ok(hash)
 }
 
+/// Whether `password` matches the Argon2 `hash`. A malformed hash is `false`.
+///
+/// **Blocking**, as [`hash_password`] — async code uses
+/// [`verify_password_async`].
 #[must_use]
 pub fn verify_password(password: &str, hash: &str) -> bool {
     argon2::verify_encoded(hash, password.as_bytes()).unwrap_or_default()
+}
+
+/// Why [`hash_password_async`] produced no hash.
+#[derive(Debug, Error)]
+#[non_exhaustive]
+pub enum PasswordHashError {
+    #[error("Argon2 failed to hash the password")]
+    Argon2(#[from] argon2::Error),
+    /// The blocking task did not finish — the runtime is shutting down, or the
+    /// task panicked.
+    #[error("the password hashing task did not complete")]
+    Task(#[from] tokio::task::JoinError),
+    /// Cannot happen while the process runs (the limiter is never closed);
+    /// an error rather than a panic all the same.
+    #[error("the password hashing limiter is closed")]
+    Limiter(#[from] tokio::sync::AcquireError),
+}
+
+/// [`hash_password`] off the async worker: on Tokio's blocking pool, at most
+/// [`MAX_CONCURRENT_HASHES`] at a time process-wide. Use this in handlers, cron
+/// jobs and startup hooks — anything `async`.
+///
+/// Works on every Tokio runtime (an actix worker, a cron job's task, a
+/// `#[tokio::main]`); outside one it hashes inline.
+///
+/// # Errors
+///
+/// [`PasswordHashError`]: Argon2's own error, or the blocking task not
+/// completing.
+pub async fn hash_password_async(password: &str) -> Result<String, PasswordHashError> {
+    let password = password.to_owned();
+    Ok(off_the_worker(move || hash_password(&password)).await??)
+}
+
+/// [`verify_password`] off the async worker, like [`hash_password_async`].
+///
+/// Fails closed: if the check cannot run at all (the runtime is shutting
+/// down), the answer is `false` and the cause is logged.
+pub async fn verify_password_async(password: &str, hash: &str) -> bool {
+    let (password, hash) = (password.to_owned(), hash.to_owned());
+    match off_the_worker(move || verify_password(&password, &hash)).await {
+        Ok(matches) => matches,
+        Err(err) => {
+            tracing::error!(error = %err, "password verification did not run");
+            false
+        }
+    }
+}
+
+/// The most Argon2 computations that run at once, however many cores the
+/// host has (the bound is `min(cores, this)`).
+///
+/// Argon2 is CPU-bound and memory-hard by design: more hashes than cores run
+/// no sooner, they only stack 19 MiB each and crowd the blocking pool that
+/// file I/O shares. Four keeps a login burst at ~76 MiB on any host; extra
+/// requests wait their turn without holding a worker thread.
+pub const MAX_CONCURRENT_HASHES: usize = 4;
+
+fn hash_permits() -> &'static tokio::sync::Semaphore {
+    static PERMITS: OnceLock<tokio::sync::Semaphore> = OnceLock::new();
+    PERMITS.get_or_init(|| {
+        let cores = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+        tokio::sync::Semaphore::new(cores.clamp(1, MAX_CONCURRENT_HASHES))
+    })
+}
+
+/// Runs `work` on the current Tokio runtime's blocking pool, holding one of
+/// the [`hash_permits`] for as long as it runs.
+///
+/// The permit moves into the blocking task, so it is released when the work
+/// ends — not when the caller stops waiting. An actix handler is dropped when
+/// its client disconnects; releasing the permit then would let the bound be
+/// exceeded by every login whose browser gave up.
+async fn off_the_worker<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, PasswordHashError> {
+    let permit = hash_permits().acquire().await?;
+    if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+        Ok(runtime
+            .spawn_blocking(move || {
+                let _permit = permit;
+                work()
+            })
+            .await?)
+    } else {
+        // No Tokio runtime to hand the work to (a plain executor): inline.
+        let out = work();
+        drop(permit);
+        Ok(out)
+    }
 }
 
 #[derive(Debug, Error)]
@@ -218,26 +325,67 @@ pub fn read_jwt<R: Role>(req: &HttpRequest) -> Result<Claims<R>, JwtError> {
 /// How long a user's session-revocation cutoff is trusted without re-reading
 /// it.
 ///
-/// The window is the cost of the cache: a revoked session stays usable for at
-/// most this long. Five seconds keeps "log out everywhere", "password changed"
-/// and "role downgraded" effectively immediate from a human's point of view,
-/// while collapsing a per-request database round-trip into one read per user
-/// per five seconds. A logout also clears the entry outright, so the common
-/// case is not delayed at all.
+/// The window is the cost of the cache — but only for writes that bypass
+/// [`invalidate_session_cache`]: every framework revocation (logout, password
+/// reset, email change, role change, account deletion) drops the entry, and a
+/// lookup racing one cannot put the old value back (see [`SessionCache`]).
+/// Five seconds collapses a per-request database round-trip into one read per
+/// user per five seconds.
 const SESSION_CUTOFF_TTL: Duration = Duration::from_secs(5);
 
 /// Cached `users.sessions_valid_after` values. `None` means "no such user",
 /// which is cached too — otherwise a flood of tokens for deleted users would
 /// hit the database on every request.
-type SessionCache = moka::sync::Cache<i64, Option<i64>>;
+///
+/// # Why a generation counter
+///
+/// A lookup reads the database and *then* caches what it read. Without a
+/// guard, one that read the old cutoff just before a revocation could cache it
+/// just after the revocation dropped the entry — and the revoked tokens would
+/// work for another [`SESSION_CUTOFF_TTL`]. So every invalidation bumps
+/// `generation`, a lookup notes the generation before its read, and it caches
+/// only if no invalidation happened since. The check and the insert share a
+/// lock with the bump-and-drop, so neither can slip between the other's
+/// halves.
+///
+/// One counter for all users, not one each: a revocation can only make a
+/// concurrent lookup for someone else skip caching (one more read later),
+/// never cache something stale, and it needs no per-user bookkeeping to bound.
+struct SessionCache {
+    entries: moka::sync::Cache<i64, Option<i64>>,
+    generation: Mutex<u64>,
+}
+
+impl SessionCache {
+    /// The generation to hand back to [`SessionCache::store_if_current`].
+    fn generation(&self) -> u64 {
+        *self.generation.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Caches `cutoff` unless an invalidation happened since `seen` was read —
+    /// in which case `cutoff` may predate a revocation and is left uncached.
+    fn store_if_current(&self, user_id: i64, cutoff: Option<i64>, seen: u64) {
+        let generation = self.generation.lock().unwrap_or_else(PoisonError::into_inner);
+        if *generation == seen {
+            self.entries.insert(user_id, cutoff);
+        }
+    }
+
+    fn invalidate(&self, user_id: i64) {
+        let mut generation = self.generation.lock().unwrap_or_else(PoisonError::into_inner);
+        *generation = generation.wrapping_add(1);
+        self.entries.invalidate(&user_id);
+    }
+}
 
 fn session_cache() -> &'static SessionCache {
     static CACHE: OnceLock<SessionCache> = OnceLock::new();
-    CACHE.get_or_init(|| {
-        moka::sync::Cache::builder()
+    CACHE.get_or_init(|| SessionCache {
+        entries: moka::sync::Cache::builder()
             .max_capacity(10_000)
             .time_to_live(SESSION_CUTOFF_TTL)
-            .build()
+            .build(),
+        generation: Mutex::new(0),
     })
 }
 
@@ -246,10 +394,13 @@ fn session_cache() -> &'static SessionCache {
 /// # Invariant
 ///
 /// **Every write to `users.sessions_valid_after`, and every deletion of a user,
-/// must be followed by this call.** Otherwise the revocation does not take
-/// effect until the cache entry expires, and "log out everywhere" silently
-/// becomes "log out everywhere within `SESSION_CUTOFF_TTL`" — a security
-/// guarantee quietly downgraded to a performance trade-off.
+/// must be followed by this call** — after the write, not before. Otherwise
+/// the revocation does not take effect until the cache entry expires, and "log
+/// out everywhere" silently becomes "log out everywhere within
+/// `SESSION_CUTOFF_TTL`" — a security guarantee quietly downgraded to a
+/// performance trade-off. A lookup that was already in flight cannot undo it:
+/// every invalidation bumps a generation counter, and a lookup only caches
+/// what it read if no invalidation happened since it started.
 ///
 /// Prefer [`revoke_sessions`], which does both halves and cannot be
 /// half-called. This is public for the cases that must bump the column as part
@@ -257,13 +408,15 @@ fn session_cache() -> &'static SessionCache {
 /// instance), where splitting the write would be worse than calling this
 /// explicitly.
 pub fn invalidate_session_cache(user_id: i64) {
-    session_cache().invalidate(&user_id);
+    session_cache().invalidate(user_id);
 }
 
 /// Revokes every outstanding session for `user_id`, effective immediately.
 ///
 /// The single entry point worth using: it stamps `sessions_valid_after` *and*
 /// drops the cached cutoff, so there is no way to do one without the other.
+/// It is a per-user cutoff, so it ends the user's sessions on every device —
+/// there is no per-session revocation.
 ///
 /// # Errors
 ///
@@ -285,16 +438,120 @@ pub async fn revoke_sessions(db: &sqlx::SqlitePool, user_id: i64) -> Result<(), 
 ///
 /// Returns the database error if the lookup fails. A failure is *not* cached.
 async fn session_cutoff(db: &sqlx::SqlitePool, user_id: i64) -> Result<Option<i64>, sqlx::Error> {
-    if let Some(cached) = session_cache().get(&user_id) {
+    let cache = session_cache();
+    if let Some(cached) = cache.entries.get(&user_id) {
         return Ok(cached);
     }
+    // Noted *before* the read: an invalidation after this point may have
+    // committed a newer cutoff than the one about to be read.
+    let seen = cache.generation();
     let cutoff: Option<i64> =
         sqlx::query_scalar("SELECT sessions_valid_after FROM users WHERE id = ?")
             .bind(user_id)
             .fetch_optional(db)
             .await?;
-    session_cache().insert(user_id, cutoff);
+    cache.store_if_current(user_id, cutoff, seen);
     Ok(cutoff)
+}
+
+/// Whether a token for `user_id` issued at `iat` is still accepted: the user
+/// exists and the token postdates their `sessions_valid_after` cutoff.
+///
+/// Strictly greater, not `>=`. Both `iat` and the cutoff are whole seconds,
+/// and revocation stamps the cutoff with the current second — so `>=`
+/// accepted every token minted during that same second, meaning a stolen token
+/// issued in the same second as a password reset survived it. `>` revokes the
+/// cutoff second entirely: the cost is that a token minted in that same second
+/// is rejected even if it was issued just after the revocation, which fails
+/// closed rather than open. A negative cutoff (shouldn't happen, but the
+/// column is signed) is treated as "no cutoff".
+pub(crate) async fn session_is_current(
+    db: &sqlx::SqlitePool,
+    user_id: i64,
+    iat: u64,
+) -> Result<bool, sqlx::Error> {
+    Ok(session_cutoff(db, user_id)
+        .await?
+        .is_some_and(|cutoff| iat > u64::try_from(cutoff).unwrap_or(0)))
+}
+
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+// Single-use tokens
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+/// How long a single-use email token (password reset, email verification,
+/// email change) is valid after it is issued.
+pub const TOKEN_TTL_HOURS: i64 = 24;
+
+/// When a token issued now expires.
+pub(crate) fn token_expiry() -> chrono::NaiveDateTime {
+    chrono::Utc::now().naive_utc() + chrono::Duration::hours(TOKEN_TTL_HOURS)
+}
+
+/// The form a single-use token is stored in: its SHA-256, hex-encoded.
+///
+/// The database never holds a working link — only this hash of the token the
+/// link carries — so a leaked database or backup cannot reset a password,
+/// verify an address or take over an account. A token is looked up by hashing
+/// what was presented and comparing hashes.
+///
+/// A plain, fast hash is enough here, unlike for passwords: the tokens are
+/// 256 random bits, so there is no dictionary to try and nothing for a slow
+/// hash or a salt to protect.
+#[must_use]
+pub fn hash_token(raw: &str) -> String {
+    use sha2::{Digest as _, Sha256};
+    let digest = Sha256::digest(raw.as_bytes());
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        let _ = write!(hex, "{byte:02x}");
+    }
+    hex
+}
+
+/// A fresh single-use token: `(raw, hash)` — 256 random bits, URL-safe
+/// base64 for the link, [`hash_token`] of it for the database.
+pub(crate) fn new_single_use_token() -> (String, String) {
+    let mut bytes = [0u8; 32];
+    rng().fill_bytes(&mut bytes);
+    let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
+    let hash = hash_token(&raw);
+    (raw, hash)
+}
+
+/// Issues a password-reset token for `user_id` and returns the raw token to
+/// put in the link (`{base_url}/reset-password?token={raw}`): the auth
+/// module's `/reset-password` consumes it, once, within [`TOKEN_TTL_HOURS`].
+///
+/// The database keeps only [`hash_token`] of it, plus the expiry. Use this
+/// instead of writing `users.reset_token` yourself — e.g. to send a
+/// "set your password" link to an account an app created on someone's
+/// behalf. A raw value written to the column matches no link. Issuing a new
+/// token replaces the previous one, which stops working.
+///
+/// # Errors
+///
+/// [`crate::error::AppError::NotFound`] when there is no such user; database
+/// errors.
+pub async fn issue_reset_token(
+    db: &sqlx::SqlitePool,
+    user_id: i64,
+) -> crate::error::AppResult<String> {
+    let (raw, hash) = new_single_use_token();
+    let updated =
+        sqlx::query("UPDATE users SET reset_token = ?, reset_token_expires_at = ? WHERE id = ?")
+            .bind(&hash)
+            .bind(token_expiry())
+            .bind(user_id)
+            .execute(db)
+            .await?
+            .rows_affected();
+    if updated == 0 {
+        return Err(crate::error::AppError::NotFound(
+            "User not found".to_string(),
+        ));
+    }
+    Ok(raw)
 }
 
 #[derive(Debug)]
@@ -355,24 +612,13 @@ async fn check_session(req: &HttpRequest, user_id: i64, iat: u64) -> Result<(), 
 
     // Cached for `SESSION_CUTOFF_TTL`; this used to be a database
     // round-trip on every authenticated request.
-    let valid_after = session_cutoff(&data.db, user_id)
+    if session_is_current(&data.db, user_id, iat)
         .await
-        .map_err(actix_web::error::ErrorInternalServerError)?;
-
-    // Strictly greater, not `>=`. Both `iat` and the cutoff are whole
-    // seconds, and revocation stamps the cutoff with the current
-    // second — so `>=` accepted every token minted during that same
-    // second, meaning a stolen token issued in the same second as a
-    // password reset survived it. `>` revokes the cutoff second
-    // entirely: the cost is that a token minted in that same second is
-    // rejected even if it was issued just after the revocation, which
-    // fails closed rather than open.
-    //
-    // A negative cutoff (shouldn't happen, but the column is signed)
-    // is treated as "no cutoff".
-    match valid_after {
-        Some(cutoff) if iat > u64::try_from(cutoff).unwrap_or(0) => Ok(()),
-        _ => Err(Error::from(AuthError::from(JwtError::Unauthorized))),
+        .map_err(actix_web::error::ErrorInternalServerError)?
+    {
+        Ok(())
+    } else {
+        Err(Error::from(AuthError::from(JwtError::Unauthorized)))
     }
 }
 
@@ -640,6 +886,191 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    /// The race the generation counter closes: a lookup reads the old cutoff,
+    /// a revocation commits and drops the cache entry, and only then does the
+    /// lookup get to cache what it read. Without the guard that put the old
+    /// cutoff back and the revoked token worked for another five seconds.
+    #[actix_web::test]
+    async fn a_lookup_that_raced_a_revocation_cannot_cache_the_old_cutoff() {
+        use actix_web::FromRequest;
+
+        let pool = memory_pool().await;
+        sqlx::query(
+            "CREATE TABLE users (id INTEGER PRIMARY KEY, sessions_valid_after INTEGER NOT NULL DEFAULT 0)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO users (id, sessions_valid_after) VALUES (4242, 0)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let data = test_app_data(pool.clone());
+        let mut user = test_user();
+        user.id = 4242;
+        let jwt = create_jwt(&user, SECRET).unwrap();
+        let req = || {
+            TestRequest::default()
+                .cookie(actix_web::cookie::Cookie::new("token", jwt.clone()))
+                .app_data(data.clone())
+                .to_http_request()
+        };
+
+        // The racing lookup, step by step: generation noted, old cutoff read...
+        let cache = session_cache();
+        let seen = cache.generation();
+        let stale: Option<i64> =
+            sqlx::query_scalar("SELECT sessions_valid_after FROM users WHERE id = 4242")
+                .fetch_optional(&pool)
+                .await
+                .unwrap();
+        // ...the revocation lands in between...
+        revoke_sessions(&pool, 4242).await.unwrap();
+        // ...and the lookup tries to cache what it read.
+        cache.store_if_current(4242, stale, seen);
+
+        assert!(
+            cache.entries.get(&4242).is_none(),
+            "a cutoff read before a revocation must not be cached after it"
+        );
+        assert!(
+            AuthUser::<DefaultRole>::from_request(&req(), &mut actix_web::dev::Payload::None)
+                .await
+                .is_err(),
+            "the revoked token must be rejected at once"
+        );
+    }
+
+    #[actix_web::test]
+    async fn async_hashing_roundtrips_on_an_actix_worker() {
+        let hash = hash_password_async("hunter2!").await.unwrap();
+        assert!(hash.starts_with("$argon2"));
+        assert!(verify_password_async("hunter2!", &hash).await);
+        assert!(!verify_password_async("hunter3!", &hash).await);
+        // Same parameters as the blocking pair, so either verifies the other's.
+        assert!(verify_password("hunter2!", &hash));
+        assert!(verify_password_async("hunter2!", &hash_password("hunter2!").unwrap()).await);
+        assert!(!verify_password_async("whatever", "not-a-real-hash").await);
+    }
+
+    #[test]
+    fn async_hashing_works_from_a_plain_tokio_runtime_and_without_one() {
+        // A cron job's task: Tokio, but no actix.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let hash = runtime.block_on(hash_password_async("cron")).unwrap();
+        assert!(runtime.block_on(verify_password_async("cron", &hash)));
+
+        // No Tokio runtime at all: hashed inline rather than panicking.
+        let hash = futures::executor::block_on(hash_password_async("plain")).unwrap();
+        assert!(futures::executor::block_on(verify_password_async(
+            "plain", &hash
+        )));
+    }
+
+    /// The point of the async pair: while Argon2 runs, the worker thread keeps
+    /// serving its other connections.
+    #[actix_web::test]
+    async fn hashing_does_not_block_the_worker_thread() {
+        let started = std::time::Instant::now();
+        let slow = off_the_worker(|| std::thread::sleep(Duration::from_millis(400)));
+        let other_connection = async {
+            actix_web::rt::time::sleep(Duration::from_millis(10)).await;
+            started.elapsed()
+        };
+        let (slow, served_after) = futures::join!(slow, other_connection);
+        slow.unwrap();
+        assert!(
+            served_after < Duration::from_millis(300),
+            "the worker was blocked for {served_after:?}"
+        );
+    }
+
+    #[test]
+    fn concurrent_hashes_are_bounded() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static RUNNING: AtomicUsize = AtomicUsize::new(0);
+        static PEAK: AtomicUsize = AtomicUsize::new(0);
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let jobs = (0..MAX_CONCURRENT_HASHES * 3).map(|_| {
+                off_the_worker(|| {
+                    let now = RUNNING.fetch_add(1, Ordering::SeqCst) + 1;
+                    PEAK.fetch_max(now, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(30));
+                    RUNNING.fetch_sub(1, Ordering::SeqCst);
+                })
+            });
+            for result in futures::future::join_all(jobs).await {
+                result.unwrap();
+            }
+        });
+        let peak = PEAK.load(Ordering::SeqCst);
+        assert!(
+            (1..=MAX_CONCURRENT_HASHES).contains(&peak),
+            "{peak} hashes ran at once"
+        );
+    }
+
+    #[test]
+    fn tokens_are_stored_as_their_sha256() {
+        // FIPS 180-2's "abc" vector: the stored form is plain SHA-256, so any
+        // tool can recompute it.
+        assert_eq!(
+            hash_token("abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+
+        let (raw, hash) = new_single_use_token();
+        assert_eq!(hash, hash_token(&raw));
+        assert_ne!(raw, hash);
+        // 256 bits, URL-safe as it is: no escaping needed in a link.
+        assert_eq!(raw.len(), 43);
+        assert!(
+            raw.chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'),
+            "{raw}"
+        );
+        assert_ne!(new_single_use_token().0, raw);
+    }
+
+    #[actix_web::test]
+    async fn issue_reset_token_stores_only_the_hash_with_an_expiry() {
+        let pool = memory_pool().await;
+        sqlx::query(
+            "CREATE TABLE users (id INTEGER PRIMARY KEY, reset_token TEXT, \
+             reset_token_expires_at DATETIME)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO users (id) VALUES (1)")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let raw = issue_reset_token(&pool, 1).await.unwrap();
+        let (stored, expires): (String, chrono::NaiveDateTime) =
+            sqlx::query_as("SELECT reset_token, reset_token_expires_at FROM users WHERE id = 1")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(stored, hash_token(&raw));
+        assert_ne!(stored, raw);
+        let ttl = expires - chrono::Utc::now().naive_utc();
+        assert!(ttl > chrono::Duration::hours(TOKEN_TTL_HOURS - 1), "{ttl}");
+        assert!(ttl <= chrono::Duration::hours(TOKEN_TTL_HOURS), "{ttl}");
+
+        assert!(matches!(
+            issue_reset_token(&pool, 2).await,
+            Err(crate::error::AppError::NotFound(_))
+        ));
     }
 
     #[test]

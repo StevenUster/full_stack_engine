@@ -5,10 +5,38 @@ pub trait Role:
     Send + Sync + Clone + std::fmt::Debug + Serialize + DeserializeOwned + 'static
 {
     fn as_str(&self) -> &str;
+    /// The role named `s`, or the no-access role for a name no role has —
+    /// for a value read back from the database, where an unknown name must
+    /// neither grant anything nor take the app down.
+    ///
+    /// For anything a person typed or a form submitted, use
+    /// [`Role::try_from_role_str`]: there an unknown name is an input error,
+    /// not "no access".
     fn from_role_str(s: &str) -> Self;
+    /// The role named `s` (trimmed, case-insensitive), or `None` when no role
+    /// has that name.
+    #[must_use]
+    fn try_from_role_str(s: &str) -> Option<Self> {
+        let wanted = s.trim();
+        Self::all()
+            .iter()
+            .find(|role| role.as_str().eq_ignore_ascii_case(wanted))
+            .cloned()
+    }
     fn is_admin(&self) -> bool;
     fn is_none(&self) -> bool;
     fn has_permission(&self, permission: &str) -> bool;
+    /// Whether `actor` holds every permission this role carries — whether
+    /// `actor` may hand this role out (or manage an account that has it)
+    /// without granting more than it has itself. An admin covers every role.
+    ///
+    /// The default knows nothing about the role's permissions, so it fails
+    /// closed: only an admin covers anything. `define_roles!` implements the
+    /// real subset check from the declared permission lists.
+    #[must_use]
+    fn is_covered_by(&self, actor: &Self) -> bool {
+        actor.is_admin()
+    }
     /// Every role, in declaration order — lets generic code (e.g. the auth
     /// module's user admin) offer a role dropdown without knowing the enum.
     fn all() -> &'static [Self]
@@ -52,6 +80,12 @@ impl Role for DefaultRole {
 
     fn has_permission(&self, _permission: &str) -> bool {
         self.is_admin()
+    }
+
+    /// Only `Admin` carries permissions, so every other role is covered by
+    /// anyone and `Admin` only by an admin.
+    fn is_covered_by(&self, actor: &Self) -> bool {
+        actor.is_admin() || !self.is_admin()
     }
 
     fn all() -> &'static [Self] {

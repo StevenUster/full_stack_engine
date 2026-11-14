@@ -1,0 +1,6 @@
+---
+import { ssr } from "fse-ssr/ssr";
+const { t, ...rest } = ssr<{ a: string; b: string }>();
+---
+
+<p>{t.greeting} {rest.a}</p>

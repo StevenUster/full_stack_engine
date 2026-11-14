@@ -1,0 +1,17 @@
+---
+// `if (prop !== undefined)` in frontmatter asks whether a value was passed
+// (a build-time question), also when the value is an SSR value.
+import { ssr } from "fse-ssr/ssr";
+
+interface Props {
+  label?: string;
+}
+const { label } = Astro.props;
+const ctx = ssr<{ fallback: string }>();
+let shown = ctx.fallback;
+if (label !== undefined) {
+  shown = label;
+}
+---
+
+<em>{shown}</em>

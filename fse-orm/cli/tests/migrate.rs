@@ -139,10 +139,18 @@ pub struct Event {
     // Not applied yet: the database still has the old shape.
     assert_eq!(table_columns(&opts, "events").await, ["id", "name"]);
 
+    // Rerunning without editing it fails — even here, where the table is
+    // empty and a NULL backfill would have slipped through — and leaves the
+    // user's file alone.
+    let err = run(&root, &opts).await.unwrap_err();
+    assert!(format!("{err:?}").contains("fse_todo"), "got: {err:?}");
+    assert!(file.exists());
+    assert_eq!(table_columns(&opts, "events").await, ["id", "name"]);
+
     // Edit the TODO the way a user would, then rerun: applied, no new file.
     fs::write(
         &file,
-        sql.replace("NULL /* TODO: backfill NOT NULL column slug */", "name"),
+        sql.replace("fse_todo('backfill NOT NULL column slug')", "name"),
     )
     .unwrap();
     let out = run(&root, &opts).await.unwrap();
@@ -305,4 +313,259 @@ async fn dry_run_writes_nothing() {
     assert!(!root.join("migrations").exists());
     assert!(!root.join(".fse").exists());
     assert!(!root.join("app.db").exists());
+}
+
+async fn pool(opts: &MigrateOpts) -> sqlx::SqlitePool {
+    sqlx::SqlitePool::connect(opts.database_url.as_deref().unwrap())
+        .await
+        .unwrap()
+}
+
+async fn exec(opts: &MigrateOpts, sql: &str) {
+    let pool = pool(opts).await;
+    sqlx::query(sql).execute(&pool).await.unwrap();
+    pool.close().await;
+}
+
+async fn strings(opts: &MigrateOpts, sql: &str) -> Vec<String> {
+    let pool = pool(opts).await;
+    let rows: Vec<(String,)> = sqlx::query_as(sql).fetch_all(&pool).await.unwrap();
+    pool.close().await;
+    rows.into_iter().map(|r| r.0).collect()
+}
+
+const EVENT_UNIQUE_NAME: &str = "
+#[derive(Table)]
+pub struct Event {
+    pub id: i64,
+    #[orm(unique)]
+    pub name: String,
+}
+";
+
+#[tokio::test]
+async fn failed_apply_undoes_the_generated_migration() {
+    let (root, opts) = project(&[("event.rs", EVENT)]);
+    run(&root, &opts).await.unwrap();
+    let snapshot = fs::read_to_string(root.join(".fse/schema.json")).unwrap();
+    exec(&opts, "INSERT INTO events (name) VALUES ('fair'), ('fair')").await;
+
+    // Making `name` unique over duplicate rows fails to apply: nothing is
+    // left behind that claims otherwise.
+    write_tables(&root, &[("event.rs", EVENT_UNIQUE_NAME)]);
+    let err = run(&root, &opts).await.unwrap_err();
+    assert!(format!("{err:?}").contains("UNIQUE"), "got: {err:?}");
+    assert_eq!(migration_files(&root).len(), 1, "generated file removed");
+    assert_eq!(
+        fs::read_to_string(root.join(".fse/schema.json")).unwrap(),
+        snapshot,
+        "snapshot restored"
+    );
+
+    // Fix the data and rerun: the migration is generated again and applied.
+    exec(&opts, "DELETE FROM events WHERE id = 2").await;
+    let out = run(&root, &opts).await.unwrap();
+    let sql = fs::read_to_string(out.generated.unwrap()).unwrap();
+    assert!(sql.contains("-- events(name) becomes UNIQUE"), "{sql}");
+    assert_eq!(migration_files(&root).len(), 2);
+    let err = {
+        let pool = pool(&opts).await;
+        let err = sqlx::query("INSERT INTO events (name) VALUES ('fair')")
+            .execute(&pool)
+            .await
+            .unwrap_err();
+        pool.close().await;
+        err
+    };
+    assert!(err.to_string().contains("UNIQUE"));
+
+    // Reverting the struct after a failure diffs against the real schema
+    // too: no migration at all.
+    let (root, opts) = project(&[("event.rs", EVENT)]);
+    run(&root, &opts).await.unwrap();
+    exec(&opts, "INSERT INTO events (name) VALUES ('fair'), ('fair')").await;
+    write_tables(&root, &[("event.rs", EVENT_UNIQUE_NAME)]);
+    let _ = run(&root, &opts).await.unwrap_err();
+    write_tables(&root, &[("event.rs", EVENT)]);
+    let out = run(&root, &opts).await.unwrap();
+    assert!(out.generated.is_none());
+}
+
+#[tokio::test]
+async fn rebuild_never_reuses_ids_of_deleted_rows() {
+    let (root, opts) = project(&[("event.rs", EVENT)]);
+    run(&root, &opts).await.unwrap();
+    exec(
+        &opts,
+        "INSERT INTO events (name) VALUES ('a'), ('b'), ('c')",
+    )
+    .await;
+    exec(&opts, "DELETE FROM events WHERE id = 3").await;
+
+    write_tables(&root, &[("event.rs", EVENT_UNIQUE_NAME)]);
+    let out = run(&root, &opts).await.unwrap();
+    assert!(
+        fs::read_to_string(out.generated.unwrap())
+            .unwrap()
+            .contains("CREATE TABLE \"events_new\"")
+    );
+
+    let pool = pool(&opts).await;
+    let id: i64 = sqlx::query_scalar("INSERT INTO events (name) VALUES ('d') RETURNING id")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    pool.close().await;
+    assert_eq!(
+        id, 4,
+        "id 3 belonged to a deleted row and must stay retired"
+    );
+}
+
+#[tokio::test]
+async fn columns_sqlite_cannot_drop_in_place_are_dropped() {
+    const RUN: &str = "
+#[derive(Table)]
+pub struct Run {
+    pub id: i64,
+    pub name: String,
+}
+";
+    const REGISTRATION: &str = "
+#[derive(Table)]
+#[orm(unique(user_id, run_id))]
+#[orm(index(user_id, note))]
+pub struct Registration {
+    pub id: i64,
+    pub user_id: i64,
+    #[orm(references(Run, on_delete = cascade))]
+    pub run_id: i64,
+    pub note: Option<String>,
+}
+";
+    let (root, opts) = project(&[("run.rs", RUN), ("registration.rs", REGISTRATION)]);
+    run(&root, &opts).await.unwrap();
+    exec(&opts, "INSERT INTO runs (name) VALUES ('relay')").await;
+    exec(
+        &opts,
+        "INSERT INTO registrations (user_id, run_id, note) VALUES (7, 1, 'hi')",
+    )
+    .await;
+
+    // A column in a composite index: the index is dropped first.
+    let without_note = REGISTRATION
+        .replace("#[orm(index(user_id, note))]\n", "")
+        .replace("    pub note: Option<String>,\n", "");
+    write_tables(&root, &[("registration.rs", &without_note)]);
+    run(&root, &opts).await.unwrap();
+    assert_eq!(
+        table_columns(&opts, "registrations").await,
+        ["id", "user_id", "run_id"]
+    );
+
+    // A foreign-key column that is also in a composite unique: rebuilt.
+    let without_run = without_note
+        .replace("#[orm(unique(user_id, run_id))]\n", "")
+        .replace(
+            "    #[orm(references(Run, on_delete = cascade))]\n    pub run_id: i64,\n",
+            "",
+        );
+    write_tables(&root, &[("registration.rs", &without_run)]);
+    run(&root, &opts).await.unwrap();
+    assert_eq!(
+        table_columns(&opts, "registrations").await,
+        ["id", "user_id"]
+    );
+    assert_eq!(
+        strings(&opts, "SELECT CAST(user_id AS TEXT) FROM registrations").await,
+        ["7"]
+    );
+}
+
+#[tokio::test]
+async fn optional_to_required_fills_existing_nulls_from_the_default() {
+    let (root, opts) = project(&[("event.rs", EVENT_WITH_LOCATION)]);
+    run(&root, &opts).await.unwrap();
+    exec(
+        &opts,
+        "INSERT INTO events (name, location) VALUES ('a', NULL), ('b', 'Berlin')",
+    )
+    .await;
+
+    write_tables(
+        &root,
+        &[(
+            "event.rs",
+            "
+#[derive(Table)]
+pub struct Event {
+    pub id: i64,
+    pub name: String,
+    #[orm(default = \"tba\")]
+    pub location: String,
+}
+",
+        )],
+    );
+    let out = run(&root, &opts).await.unwrap();
+    assert!(!out.needs_manual_edit);
+    assert_eq!(
+        strings(&opts, "SELECT location FROM events ORDER BY id").await,
+        ["tba", "Berlin"]
+    );
+}
+
+#[tokio::test]
+async fn removed_enum_value_waits_for_a_manual_edit() {
+    const ITEM: &str = "
+#[derive(DbEnum)]
+pub enum Status {
+    Draft,
+    Archived,
+}
+
+#[derive(Table)]
+pub struct Item {
+    pub id: i64,
+    #[orm(default = \"draft\")]
+    pub status: Status,
+}
+";
+    let (root, opts) = project(&[("item.rs", ITEM)]);
+    run(&root, &opts).await.unwrap();
+    exec(
+        &opts,
+        "INSERT INTO items (status) VALUES ('draft'), ('archived')",
+    )
+    .await;
+
+    // `Archived` becomes `Retired`: generated, not applied.
+    write_tables(&root, &[("item.rs", &ITEM.replace("Archived", "Retired"))]);
+    let out = run(&root, &opts).await.unwrap();
+    assert!(out.needs_manual_edit);
+    let file = out.generated.unwrap();
+    let sql = fs::read_to_string(&file).unwrap();
+    assert!(
+        sql.contains("items.status: no longer allows 'archived'"),
+        "{sql}"
+    );
+
+    // Unedited, it fails and stays for the user to edit.
+    let _ = run(&root, &opts).await.unwrap_err();
+    assert!(file.exists());
+
+    fs::write(
+        &file,
+        sql.replace(
+            "fse_todo('value for status rows outside the enum')",
+            "'retired'",
+        ),
+    )
+    .unwrap();
+    let out = run(&root, &opts).await.unwrap();
+    assert!(out.generated.is_none());
+    assert_eq!(
+        strings(&opts, "SELECT status FROM items ORDER BY id").await,
+        ["draft", "retired"]
+    );
 }

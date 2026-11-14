@@ -162,7 +162,7 @@ pub fn expand(input: &QueryInput, mode: &Mode) -> syn::Result<TokenStream> {
         Some(table_name.as_str())
     };
 
-    let filter = filter::compile(&input.filter, &table, qualifier)?;
+    let filter = filter::compile(&input.filter, &table, &input.table_ident, qualifier)?;
     let where_clause = if filter.sql.is_empty() {
         String::new()
     } else {

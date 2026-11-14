@@ -16,7 +16,7 @@ use quote::{format_ident, quote};
 use syn::Token;
 use syn::parse::{Parse, ParseStream};
 
-use crate::{codegen, lookup};
+use crate::{bind, codegen, lookup};
 
 pub struct InsertInput {
     table_ident: syn::Ident,
@@ -53,10 +53,11 @@ pub fn expand(input: &InsertInput) -> syn::Result<TokenStream> {
     let table = lookup::load_table(&input.table_ident.to_string(), input.table_ident.span())?;
     let auto_id_col = table.auto_id().then_some("id");
 
-    // Values are evaluated in the caller scope as owned locals (no `?`, no
-    // capture of surrounding variables by the async block); the fallible
-    // json/enum conversions then run *inside* the async block, where `?`
-    // targets the query's Result — same split as `update!`.
+    // Values are evaluated in the caller scope as owned locals of the
+    // field's own type (no `?`, no capture of surrounding variables by the
+    // async block; a mistyped value is a compile error, see `bind`); the
+    // fallible json/enum conversions then run *inside* the async block,
+    // where `?` targets the query's Result — same split as `update!`.
     let mut raw_locals: Vec<TokenStream> = Vec::new();
     let mut conv_locals: Vec<TokenStream> = Vec::new();
     let mut args: Vec<syn::Ident> = Vec::new();
@@ -86,7 +87,8 @@ pub fn expand(input: &InsertInput) -> syn::Result<TokenStream> {
 
         let raw = format_ident!("__raw{i}");
         let out = format_ident!("__ins{i}");
-        raw_locals.push(quote! { let #raw = #value; });
+        let typed = bind::assigned(&input.table_ident, column, value);
+        raw_locals.push(quote! { let #raw = #typed; });
 
         if column.json {
             conv_locals.push(if column.nullable {

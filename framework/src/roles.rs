@@ -1,4 +1,24 @@
 /// Macro that generates an `AppRole` enum with all trait impls from a single definition.
+///
+/// One role must be declared with `["none"]`: a role name read back from the
+/// database that no role has (a renamed or removed role) falls back to it, and
+/// a role set without one does not compile —
+///
+/// ```
+/// full_stack_engine::define_roles! {
+///     (Admin, "admin", ["all"]),
+///     (Editor, "editor", ["posts.read", "posts.write"]),
+///     (None, "none", ["none"]),
+/// }
+/// ```
+///
+/// ```compile_fail
+/// // No `["none"]` role: a compile error, not a panic on the first unknown name.
+/// full_stack_engine::define_roles! {
+///     (Admin, "admin", ["all"]),
+///     (Editor, "editor", ["posts.read", "posts.write"]),
+/// }
+/// ```
 #[macro_export]
 macro_rules! define_roles {
     ( $( ($variant:ident, $str:literal, [ $($perm:literal),* $(,)? ]) ),+ $(,)? ) => {
@@ -16,6 +36,26 @@ macro_rules! define_roles {
         }
 
         impl AppRole {
+            /// What a role name no role has falls back to in `from_role_str`:
+            /// the first role declared with `["none"]`. Evaluated at compile
+            /// time — a role set without one does not build, rather than
+            /// panicking the first time an unknown name is read.
+            const NO_ACCESS: Self = {
+                let mut found: ::core::option::Option<Self> = ::core::option::Option::None;
+                $(
+                    if found.is_none() && $crate::roles::declares(&[$($perm),*], "none") {
+                        found = ::core::option::Option::Some(Self::$variant);
+                    }
+                )+
+                match found {
+                    ::core::option::Option::Some(role) => role,
+                    ::core::option::Option::None => panic!(
+                        "define_roles! needs a no-access role, e.g. `(None, \"none\", [\"none\"])`: \
+                         a role name no role has (a stale database value) falls back to it"
+                    ),
+                }
+            };
+
             /// Inherent mirror of `Role::as_str`, so ORM-generated code (and
             /// call sites without the `Role` trait in scope) can use it.
             pub fn as_str(&self) -> &'static str {
@@ -54,12 +94,13 @@ macro_rules! define_roles {
             }
 
             fn from_role_str(s: &str) -> Self {
-                match s.to_lowercase().as_str() {
-                    $( $str => Self::$variant, )+
-                    _ => {
-                        $( if [$($perm),*].contains(&"none") { return Self::$variant; } )+
-                        unreachable!()
-                    }
+                <Self as $crate::prelude::Role>::try_from_role_str(s).unwrap_or(Self::NO_ACCESS)
+            }
+
+            fn try_from_role_str(s: &str) -> ::core::option::Option<Self> {
+                match s.trim().to_lowercase().as_str() {
+                    $( $str => ::core::option::Option::Some(Self::$variant), )+
+                    _ => ::core::option::Option::None,
                 }
             }
 
@@ -73,6 +114,21 @@ macro_rules! define_roles {
                 match self {
                     $( Self::$variant => [$($perm),*].contains(&"none") ),+
                 }
+            }
+
+            fn is_covered_by(&self, actor: &Self) -> bool {
+                if <Self as $crate::prelude::Role>::is_admin(actor) { return true; }
+                // `all` is not a permission `has_permission` can be asked
+                // for; only an admin covers an admin role.
+                if <Self as $crate::prelude::Role>::is_admin(self) { return false; }
+                let declared: &[&str] = match self {
+                    $( Self::$variant => &[$($perm),*] ),+
+                };
+                // A wildcard (`crm.*`) is covered only by the same wildcard:
+                // `has_permission("crm.*")` matches nothing narrower.
+                declared
+                    .iter()
+                    .all(|p| *p == "none" || <Self as $crate::prelude::Role>::has_permission(actor, p))
             }
 
             fn has_permission(&self, permission: &str) -> bool {
@@ -98,6 +154,12 @@ macro_rules! define_roles {
             }
         }
 
+        // Forces `NO_ACCESS` to be evaluated even in a crate that never calls
+        // `from_role_str`, so a missing no-access role is always a build error.
+        const _: () = {
+            let _ = AppRole::NO_ACCESS;
+        };
+
         impl std::fmt::Display for AppRole {
             fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
                 write!(f, "{}", <Self as $crate::prelude::Role>::as_str(self))
@@ -106,7 +168,8 @@ macro_rules! define_roles {
 
         // Never fails: unknown strings map to the no-access role, so a role
         // read back from the database can't take the app down. Required for
-        // `#[orm(text)]` columns, which decode via `FromStr`.
+        // `#[orm(text)]` columns, which decode via `FromStr`. Input from a
+        // person goes through `Role::try_from_role_str` instead.
         impl std::str::FromStr for AppRole {
             type Err = ::std::string::String;
 
@@ -115,4 +178,42 @@ macro_rules! define_roles {
             }
         }
     };
+}
+
+/// Whether `permissions` contains `wanted` — a `const fn`, so `define_roles!`
+/// can find its no-access role at compile time. Not part of the public API.
+#[doc(hidden)]
+#[must_use]
+pub const fn declares(permissions: &[&str], wanted: &str) -> bool {
+    let wanted = wanted.as_bytes();
+    let mut i = 0;
+    while i < permissions.len() {
+        let candidate = permissions[i].as_bytes();
+        if candidate.len() == wanted.len() {
+            let mut j = 0;
+            while j < wanted.len() && candidate[j] == wanted[j] {
+                j += 1;
+            }
+            if j == wanted.len() {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::declares;
+
+    #[test]
+    fn declares_matches_whole_entries_only() {
+        assert!(declares(&["users.read", "none"], "none"));
+        assert!(!declares(&["users.read"], "none"));
+        assert!(!declares(&[], "none"));
+        // Neither a prefix nor an extension of the wanted entry matches.
+        assert!(!declares(&["non"], "none"));
+        assert!(!declares(&["nones"], "none"));
+    }
 }

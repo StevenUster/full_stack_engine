@@ -27,6 +27,7 @@
 use secrecy::{ExposeSecret, SecretString};
 
 use crate::Env;
+use crate::rate_limiter::TrustedProxies;
 
 /// The shortest `JWT_SECRET` the app will boot with. HS256 signs and verifies
 /// with this exact byte string as the key, so its entropy is the only thing
@@ -122,6 +123,13 @@ pub struct Config {
     pub currency: Option<String>,
     /// `CORS_ALLOWED_ORIGINS` — see [`Config::cors`].
     pub cors: CorsConfig,
+    /// `TRUSTED_PROXIES` — the reverse proxies whose `X-Forwarded-For` /
+    /// `X-Real-IP` are believed when working out a request's client address
+    /// (rate limiting, the request span's `client.address`). Comma-separated
+    /// addresses and CIDR ranges, IPv4 and IPv6. Unset trusts nobody: the TCP
+    /// peer is the client. An app behind a reverse proxy must set it, or every
+    /// visitor shares the proxy's rate-limit bucket. See [`TrustedProxies`].
+    pub trusted_proxies: TrustedProxies,
 }
 
 /// Cross-origin access policy for the whole app (see
@@ -167,6 +175,7 @@ impl std::fmt::Debug for Config {
             .field("rate_limit", &self.rate_limit)
             .field("currency", &self.currency)
             .field("cors", &self.cors)
+            .field("trusted_proxies", &self.trusted_proxies)
             .finish()
     }
 }
@@ -275,6 +284,7 @@ impl Config {
 
         let cors = parse_cors(&var, &mut problems);
         let currency = parse_currency(&var, &mut problems);
+        let trusted_proxies = parse_trusted_proxies(&var, &mut problems);
 
         if !problems.is_empty() {
             return Err(ConfigError { problems });
@@ -295,6 +305,7 @@ impl Config {
             rate_limit,
             currency,
             cors,
+            trusted_proxies,
         })
     }
 
@@ -362,6 +373,27 @@ fn parse_cors(var: &dyn Fn(&str) -> Option<String>, problems: &mut Vec<String>) 
     } else {
         CorsConfig::Origins(origins)
     }
+}
+
+/// `TRUSTED_PROXIES`: unset (or blank) trusts nobody. Every entry that is not
+/// an address or a CIDR range is its own problem — a typo silently dropped
+/// would leave that proxy's visitors in one shared bucket.
+fn parse_trusted_proxies(
+    var: &dyn Fn(&str) -> Option<String>,
+    problems: &mut Vec<String>,
+) -> TrustedProxies {
+    let Some(raw) = var("TRUSTED_PROXIES") else {
+        return TrustedProxies::default();
+    };
+    TrustedProxies::parse(&raw).unwrap_or_else(|bad| {
+        for entry in bad {
+            problems.push(format!(
+                "TRUSTED_PROXIES entry `{entry}` is not an IP address or CIDR range \
+                 (e.g. `10.0.0.0/8`, `192.168.1.10`, `fd00::/8`)"
+            ));
+        }
+        TrustedProxies::default()
+    })
 }
 
 /// `CURRENCY`: an ISO 4217 code, upper-cased.
@@ -733,6 +765,52 @@ mod tests {
         vars.insert("CURRENCY".into(), "EUROS".into());
         let err = load(&vars).unwrap_err().to_string();
         assert!(err.contains("ISO 4217"), "{err}");
+    }
+
+    #[test]
+    fn trusted_proxies_default_to_nobody() {
+        // The safe default: forwarding headers are ignored and the TCP peer is
+        // the client, so nobody can pick their own rate-limit bucket.
+        assert!(load(&base()).unwrap().trusted_proxies.is_empty());
+
+        let mut vars = base();
+        vars.insert("TRUSTED_PROXIES".into(), "  ".into());
+        assert!(load(&vars).unwrap().trusted_proxies.is_empty());
+    }
+
+    #[test]
+    fn trusted_proxies_take_addresses_and_ranges_of_both_families() {
+        let mut vars = base();
+        vars.insert(
+            "TRUSTED_PROXIES".into(),
+            " 10.0.0.0/8, 192.168.1.10 ,fd00::/8, ::1 ".into(),
+        );
+        let proxies = load(&vars).unwrap().trusted_proxies;
+        for inside in ["10.20.30.40", "192.168.1.10", "fd12::7", "::1"] {
+            assert!(proxies.contains(inside.parse().unwrap()), "{inside}");
+        }
+        for outside in ["11.0.0.1", "192.168.1.11", "2001:db8::1"] {
+            assert!(!proxies.contains(outside.parse().unwrap()), "{outside}");
+        }
+    }
+
+    #[test]
+    fn every_bad_trusted_proxy_entry_is_reported_with_the_other_problems() {
+        let mut vars = base();
+        vars.insert(
+            "TRUSTED_PROXIES".into(),
+            "10.0.0.0/8, proxy.internal, 10.0.0.0/33, fd00::/129".into(),
+        );
+        vars.insert("PORT".into(), "nope".into());
+        let message = load(&vars).unwrap_err().to_string();
+        for entry in ["proxy.internal", "10.0.0.0/33", "fd00::/129"] {
+            assert!(
+                message.contains(&format!("TRUSTED_PROXIES entry `{entry}`")),
+                "{entry} missing from: {message}"
+            );
+        }
+        assert!(message.contains("PORT"), "{message}");
+        assert!(message.contains("4 problems"), "{message}");
     }
 
     #[test]

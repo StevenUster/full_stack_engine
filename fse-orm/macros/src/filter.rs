@@ -1,6 +1,8 @@
 //! Compiles the `find!` filter expression into a WHERE fragment plus bind
 //! expressions. Column names are validated against the table at compile
-//! time; every value stays a `?` placeholder.
+//! time; every value stays a `?` placeholder, and is converted into the
+//! column's Rust type first (see `bind`), so comparing a column with a
+//! value of the wrong type is a compile error.
 //!
 //! Grammar:
 //! - `all` — no filter
@@ -18,6 +20,17 @@ use proc_macro2::TokenStream;
 use quote::{format_ident, quote};
 use syn::spanned::Spanned;
 
+use crate::bind;
+
+/// The table a filter is compiled against: its schema, and the struct
+/// ident as written at the call site (for the typed binds' accessors).
+#[derive(Clone, Copy)]
+struct Target<'a> {
+    table: &'a TableDef,
+    ident: &'a syn::Ident,
+    qualifier: Option<&'a str>,
+}
+
 pub struct Filter {
     /// WHERE fragment without the `WHERE` keyword; empty for `all`.
     pub sql: String,
@@ -32,7 +45,12 @@ pub struct Filter {
 /// name is ambiguous, so every reference to the primary table's own columns
 /// must be qualified (`{qualifier}.{col}`). `None` (the no-join case)
 /// produces byte-identical SQL to before this parameter existed.
-pub fn compile(expr: &syn::Expr, table: &TableDef, qualifier: Option<&str>) -> syn::Result<Filter> {
+pub fn compile(
+    expr: &syn::Expr,
+    table: &TableDef,
+    table_ident: &syn::Ident,
+    qualifier: Option<&str>,
+) -> syn::Result<Filter> {
     if let syn::Expr::Path(p) = expr
         && p.path.is_ident("all")
     {
@@ -47,7 +65,12 @@ pub fn compile(expr: &syn::Expr, table: &TableDef, qualifier: Option<&str>) -> s
         locals: Vec::new(),
         args: Vec::new(),
     };
-    let sql = walk(expr, table, qualifier, &mut filter)?;
+    let target = Target {
+        table,
+        ident: table_ident,
+        qualifier,
+    };
+    let sql = walk(expr, target, &mut filter)?;
     filter.sql = sql;
     Ok(filter)
 }
@@ -60,37 +83,32 @@ fn qualified(name: &str, qualifier: Option<&str>) -> String {
     }
 }
 
-fn walk(
-    expr: &syn::Expr,
-    table: &TableDef,
-    qualifier: Option<&str>,
-    out: &mut Filter,
-) -> syn::Result<String> {
+fn walk(expr: &syn::Expr, target: Target<'_>, out: &mut Filter) -> syn::Result<String> {
     match expr {
-        syn::Expr::Paren(p) => walk(&p.expr, table, qualifier, out),
+        syn::Expr::Paren(p) => walk(&p.expr, target, out),
         syn::Expr::Binary(b) => match b.op {
             syn::BinOp::And(_) => {
-                let left = walk(&b.left, table, qualifier, out)?;
-                let right = walk(&b.right, table, qualifier, out)?;
+                let left = walk(&b.left, target, out)?;
+                let right = walk(&b.right, target, out)?;
                 Ok(format!("({left} AND {right})"))
             }
             syn::BinOp::Or(_) => {
-                let left = walk(&b.left, table, qualifier, out)?;
-                let right = walk(&b.right, table, qualifier, out)?;
+                let left = walk(&b.left, target, out)?;
+                let right = walk(&b.right, target, out)?;
                 Ok(format!("({left} OR {right})"))
             }
-            syn::BinOp::Eq(_) => comparison(b, "=", table, qualifier, out),
-            syn::BinOp::Ne(_) => comparison(b, "<>", table, qualifier, out),
-            syn::BinOp::Lt(_) => comparison(b, "<", table, qualifier, out),
-            syn::BinOp::Le(_) => comparison(b, "<=", table, qualifier, out),
-            syn::BinOp::Gt(_) => comparison(b, ">", table, qualifier, out),
-            syn::BinOp::Ge(_) => comparison(b, ">=", table, qualifier, out),
+            syn::BinOp::Eq(_) => comparison(b, "=", target, out),
+            syn::BinOp::Ne(_) => comparison(b, "<>", target, out),
+            syn::BinOp::Lt(_) => comparison(b, "<", target, out),
+            syn::BinOp::Le(_) => comparison(b, "<=", target, out),
+            syn::BinOp::Gt(_) => comparison(b, ">", target, out),
+            syn::BinOp::Ge(_) => comparison(b, ">=", target, out),
             _ => Err(syn::Error::new(
                 b.op.span(),
                 "unsupported operator in filter",
             )),
         },
-        syn::Expr::MethodCall(call) => method(call, table, qualifier, out),
+        syn::Expr::MethodCall(call) => method(call, target, out),
         other => Err(syn::Error::new(
             other.span(),
             "expected a filter like `col == value`, `col.contains(v)` or `all`",
@@ -101,23 +119,20 @@ fn walk(
 fn comparison(
     b: &syn::ExprBinary,
     op: &str,
-    table: &TableDef,
-    qualifier: Option<&str>,
+    target: Target<'_>,
     out: &mut Filter,
 ) -> syn::Result<String> {
-    let column = column_of(&b.left, table)?;
-    let arg = bind(&b.right, out);
-    Ok(format!("{} {op} {arg}", qualified(&column.name, qualifier)))
+    let column = column_of(&b.left, target.table)?;
+    let arg = bind_value(bind::compared(target.ident, column, &b.right), out);
+    Ok(format!(
+        "{} {op} {arg}",
+        qualified(&column.name, target.qualifier)
+    ))
 }
 
-fn method(
-    call: &syn::ExprMethodCall,
-    table: &TableDef,
-    qualifier: Option<&str>,
-    out: &mut Filter,
-) -> syn::Result<String> {
-    let column = column_of(&call.receiver, table)?;
-    let name = qualified(&column.name, qualifier);
+fn method(call: &syn::ExprMethodCall, target: Target<'_>, out: &mut Filter) -> syn::Result<String> {
+    let column = column_of(&call.receiver, target.table)?;
+    let name = qualified(&column.name, target.qualifier);
     let method = call.method.to_string();
 
     let one_arg = || -> syn::Result<&syn::Expr> {
@@ -170,7 +185,7 @@ fn method(
                 "gt_opt" => ">",
                 _ => ">=",
             };
-            let arg = bind_twice(one_arg()?, out);
+            let arg = bind_twice(bind::compared_opt(target.ident, column, one_arg()?), out);
             Ok(format!("({arg} IS NULL OR {name} {op} {arg})"))
         }
         other => Err(syn::Error::new(
@@ -208,10 +223,11 @@ pub fn column_of<'t>(expr: &syn::Expr, table: &'t TableDef) -> syn::Result<&'t C
     Ok(column)
 }
 
-/// Hoist `expr` into a local and emit one `?`, returning the placeholder.
-fn bind(expr: &syn::Expr, out: &mut Filter) -> String {
+/// Hoist the typed value into a local and emit one `?`, returning the
+/// placeholder.
+fn bind_value(value: TokenStream, out: &mut Filter) -> String {
     let name = format_ident!("__fb{}", out.locals.len());
-    out.locals.push(quote! { let #name = #expr; });
+    out.locals.push(quote! { let #name = #value; });
     out.args.push(name);
     "?".into()
 }
@@ -219,9 +235,9 @@ fn bind(expr: &syn::Expr, out: &mut Filter) -> String {
 /// Hoist once, bind twice (`_opt` operators test and use the same value).
 /// Both placeholders bind the same local; the caller's format string uses
 /// the returned `?` for each occurrence.
-fn bind_twice(expr: &syn::Expr, out: &mut Filter) -> String {
+fn bind_twice(value: TokenStream, out: &mut Filter) -> String {
     let name = format_ident!("__fb{}", out.locals.len());
-    out.locals.push(quote! { let #name = #expr; });
+    out.locals.push(quote! { let #name = #value; });
     out.args.push(name.clone());
     out.args.push(name);
     "?".into()

@@ -1401,6 +1401,11 @@ impl AppStack {
             .app_data(self.enabled_modules.clone())
             .app_data(self.maintenance.clone())
             .app_data(web::Data::new(self.app_data()))
+            // Read by `rate_limiter::client_ip` — the rate limiters and the
+            // request span's `client.address` — to decide whose forwarding
+            // headers to believe. App-level data, so the outermost middleware
+            // (the global rate limiter) sees it too.
+            .app_data(self.cfg.trusted_proxies.clone())
             // Maintenance mode (see `maintenance`). Innermost, so it sees the
             // path normalized and without a language prefix, and its page
             // still gets the CSP nonce, compression and the request span.
@@ -2759,5 +2764,58 @@ mod tests {
         assert!(html.contains("<option selected>Admin</option>"));
         assert!(html.contains("<option>user</option>"));
         assert!(html.contains("(2)"));
+    }
+
+    /// `TRUSTED_PROXIES` from the boot configuration reaches the outermost
+    /// layer of the production stack — the global rate limiter — so behind a
+    /// configured proxy every client gets its own bucket, and a client
+    /// reaching the app directly cannot buy one with a header.
+    #[actix_web::test]
+    async fn trusted_proxies_from_the_config_key_the_global_rate_limiter() {
+        let db = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        settings::ensure_table(&db).await.unwrap();
+        let mut cfg = testing::config("0123456789abcdef0123456789abcdef");
+        cfg.rate_limit = config::RateLimitConfig {
+            per_second: 1,
+            burst: 1,
+        };
+        cfg.trusted_proxies = rate_limiter::TrustedProxies::parse("10.0.0.0/8").unwrap();
+        let theme = themes::Theme::new(themes::ThemeManifest {
+            name: "plain".into(),
+            parent: None,
+            version: None,
+            description: None,
+            modules: Vec::new(),
+        })
+        .with_file("index.html", "hi");
+        let stack = FrameworkApp::new()
+            .theme(theme)
+            .into_stack(std::sync::Arc::new(cfg), db, TemplateMode::Strict)
+            .unwrap();
+        let app = actix_web::test::init_service(stack.app()).await;
+        let call = |peer: &str, xff: &str| {
+            actix_web::test::call_service(
+                &app,
+                actix_web::test::TestRequest::get()
+                    .uri("/healthz")
+                    .peer_addr(peer.parse().unwrap())
+                    .insert_header(("X-Forwarded-For", xff.to_string()))
+                    .to_request(),
+            )
+        };
+
+        // Through the proxy: two clients, two buckets.
+        assert_eq!(call("10.0.0.2:1", "203.0.113.1").await.status(), StatusCode::OK);
+        assert_eq!(call("10.0.0.2:1", "203.0.113.2").await.status(), StatusCode::OK);
+        // Directly: the second request is the same client, whatever it claims.
+        assert_eq!(call("198.51.100.9:1", "203.0.113.3").await.status(), StatusCode::OK);
+        assert_eq!(
+            call("198.51.100.9:1", "203.0.113.4").await.status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
     }
 }

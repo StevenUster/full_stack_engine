@@ -37,6 +37,7 @@ the permission it requires — use it to check what exists.
 fse new <name>            # new app (blank, ready to run)
 fse migrate               # after any model change
 fse migrate --dry-run     # show the pending schema change
+fse prepare --check       # in CI: fail when .sqlx/ is stale (writes nothing)
 fse routes                # generated routes + permissions
 cargo test                # everything, against the real stack
 cargo clippy --all-targets   # must stay warning-free (deny(warnings))
@@ -423,6 +424,17 @@ Rules:
 - **Database access only through the ORM**: `find!`, `find_one!`,
   `find_page!`, `count!`, `insert!`, `update!`, `delete_rows!`, `X::fetch`,
   `X::find().filter(...)`. Never raw SQL, never `format!` into a query.
+- Every value a query macro binds is converted to the struct field's own
+  type first, so a wrong type is a compile error (`update!(X, db, id == 1;
+  price = some_string)` doesn't build — it used to store text in a REAL
+  column). Pass the field's type, `&T`, `T` for an `Option<T>` field, or
+  `&str` for text; convert anything else yourself.
+- `X::update_set()` / `X::delete_where()` refuse to run without a
+  `.filter(...)` (an `Err`, nothing touched); write `.all_rows()` when you
+  do mean every row.
+- A read-then-write that must be atomic: `fse_orm::begin_immediate(&db)`
+  (takes the write lock up front — a plain `begin()` can fail with
+  `SQLITE_BUSY` at its first write, which no busy timeout retries).
 - **Deleting a model's row: `delete_as::<X>(&data.db, &current, id)`**, with
   `current = CurrentUser::from_claims(&user.claims)`. It runs what the
   generated delete route runs — `{base}.read`/`.write`, scope/owner/parent,
@@ -437,7 +449,16 @@ Rules:
 - Sessions: set the auth cookie only via `auth::session_cookie(&data, id, &role)`
   (after a role change), end it with `auth::logout_cookie`, revoke with
   `auth::revoke_sessions(db, user_id)` — never write `sessions_valid_after`
-  or build a `token` cookie yourself.
+  or build a `token` cookie yourself. Revocation is per user: it ends every
+  device's session (as `/logout` does).
+- Passwords: `hash_password_async` / `verify_password_async` in anything
+  async (Argon2 on the blocking pool); the plain `hash_password` /
+  `verify_password` block the worker and are for synchronous code only.
+- A set-password / reset link for an account the app created:
+  `let token = auth::issue_reset_token(&data.db, user_id).await?;` and link
+  `{base_url}/reset-password?token={token}`. Never write `reset_token` (or
+  any `*_token` column of `users`) yourself: only a hash is stored, so a raw
+  value there matches no link.
 - Redirect targets are your own literals — never echo a URL from input.
 - Public free text: `text::strip_urls`; slugs: `text::slugify`; HTML
   outside templates: `tera::escape_html`; uploads: `uploads::save_upload` /
@@ -538,9 +559,23 @@ These compile to Tera, which has limits — fse-ssr errors at build time when
 you hit one:
 - No grouping parentheses: `(a || b) && c` fails → compute a flag
   server-side (or in `decorate`).
-- `??` is a Tera default (only for **missing** keys, not nulls) and is
+- `??` is a Tera default (for missing keys and nulls) and is
   rewritten even in frontmatter — for a build-time fallback between two
   values use a plain `if`.
+- `x === null` / `x == null` test "null or missing" on the server,
+  `x === undefined` "missing". In a frontmatter `if` they ask whether a
+  value was *passed* (`if (prop !== undefined)`), which is a build-time
+  question.
+- `+ - * / %` on SSR values are Tera math (`{i + 1}`,
+  `` href={`?page=${page - 1}`} ``); `+` with a string is text. A `.length`
+  or `??` value must come first (`rows.length - 1`).
+- Page text is text: `{{`, `{%`, `{#` in text, attributes, scripts and
+  styles render literally. Tera written on purpose goes through `set:html`
+  (`<tbody set:html={"{{ rows | safe }}"} />`).
+- SSR values can't be spread, enumerated or serialized at build time
+  (`{...row}`, `define:vars`, `JSON.stringify`), and a condition
+  (`a ? b : c` on an SSR value) can't be read as data — bind attributes one
+  by one, or read the data in the browser with `pageProps()`.
 - String literals in expressions can't contain quotes/apostrophes.
 - No Tera filters from `.astro` — use `{col}_display` (`#[ui(format)]`) or
   `decorate`.
@@ -606,7 +641,10 @@ Guaranteed by default:
 - Parameterized SQL only (the ORM); LIKE input escaped; page sizes clamped.
 - Autoescaped templates; per-request CSP nonce; hardened headers; HttpOnly +
   SameSite=Strict (+Secure in prod) session cookie — the CSRF defence for
-  every POST; Argon2 passwords; per-IP rate limits; sessions revocable.
+  every POST; Argon2 passwords; per-IP and per-account rate limits on the
+  auth forms; sessions revocable (logout revokes); single-use email tokens
+  stored hashed; `users.write` can only grant roles within its own
+  permissions.
 - `_back` redirects only inside the model's own pages.
 - Config validated at boot; secrets can't be logged.
 
@@ -644,9 +682,19 @@ pre-deployment backup).
 Environment (`.env`): `ENV`, `DATABASE_URL`, `DOMAIN`, `PROTOCOL`, `PORT`,
 `JWT_SECRET` (≥ 32 chars), optional `SMTP_HOST`/`SMTP_USER`/`SMTP_PASS`,
 `EMAIL_VERIFICATION_ENABLED`, `ADMIN_EMAIL`/`ADMIN_PASSWORD`, `THEME`,
-`CORS_ALLOWED_ORIGINS`, `LOG_LEVEL`, `OTEL_EXPORTER_OTLP_ENDPOINT`,
-`SENTRY_DSN`. The app refuses to boot with an invalid configuration and
-lists every problem.
+`CORS_ALLOWED_ORIGINS`, `TRUSTED_PROXIES`, `LOG_LEVEL`,
+`OTEL_EXPORTER_OTLP_ENDPOINT`, `SENTRY_DSN`. The app refuses to boot with an
+invalid configuration and lists every problem.
+
+`TRUSTED_PROXIES` — comma-separated IPs and CIDR ranges (IPv4/IPv6) of your
+own reverse proxies. Only requests *from* those addresses have their
+`X-Forwarded-For`/`X-Real-IP` believed; unset trusts nobody and keys rate
+limits on the TCP peer. **An app behind a reverse proxy must set it** — the
+proxy's address, or the private ranges of the container network when the
+app port is not published (`10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,fc00::/7`)
+— or every visitor arrives as the proxy and shares its rate-limit buckets:
+twenty logins at once for the whole site, and anyone can use up any
+account's login attempts.
 
 Deploy: `docker build` (multi-stage; `SQLX_OFFLINE=true` uses `.sqlx/`),
 one binary with migrations, locales and themes embedded; persist `data/`.

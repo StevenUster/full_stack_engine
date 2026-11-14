@@ -246,9 +246,21 @@ fn id_from(location: Option<String>) -> i64 {
 #[actix_web::test]
 async fn hooks_and_owner_over_http() {
     let db = SqlitePool::connect(env!("DATABASE_URL")).await.unwrap();
-    Campaign::delete_where().execute(&db).await.unwrap();
-    CampaignManager::delete_where().execute(&db).await.unwrap();
-    Pledge::delete_where().execute(&db).await.unwrap();
+    Campaign::delete_where()
+        .all_rows()
+        .execute(&db)
+        .await
+        .unwrap();
+    CampaignManager::delete_where()
+        .all_rows()
+        .execute(&db)
+        .await
+        .unwrap();
+    Pledge::delete_where()
+        .all_rows()
+        .execute(&db)
+        .await
+        .unwrap();
 
     let (_, admin) = login(&db, "admin", AppRole::Admin).await;
     let (manager_id, manager) = login(&db, "manager", AppRole::Manager).await;

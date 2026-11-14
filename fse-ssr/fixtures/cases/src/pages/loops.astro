@@ -1,0 +1,12 @@
+---
+import { ssr } from "fse-ssr/ssr";
+import Tags from "../components/Tags.astro";
+
+const { rows } = ssr<{ rows: { title: string; tags: { name: string }[] }[] }>();
+---
+
+<ul id="child">{rows.map((row, i) => <li><Tags row={row} index={i} /></li>)}</ul>
+<ul id="inline">
+  {rows.map((row, i) => <li>{row.tags.map((tag) => <b>{i}/{tag.name}</b>)}</li>)}
+</ul>
+<ul id="no-index">{rows.map((row) => <li>{row.title}</li>)}</ul>

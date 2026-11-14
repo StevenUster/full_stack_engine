@@ -1,0 +1,14 @@
+# Renders fse-ssr's emitted templates with the Tera the framework uses, so the
+# regression tests check what a page shows, not only the template text. Not
+# part of any workspace; run by test/compile.test.ts.
+[package]
+name = "fse-ssr-tera-render"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+serde_json = "1"
+tera = { version = "=1.20.1", default-features = false }
+
+[workspace]

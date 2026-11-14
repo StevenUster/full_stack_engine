@@ -138,7 +138,11 @@ async fn resource_crud_round_trip() {
     let db = sqlx::SqlitePool::connect(env!("DATABASE_URL"))
         .await
         .unwrap();
-    Article::delete_where().execute(&db).await.unwrap();
+    Article::delete_where()
+        .all_rows()
+        .execute(&db)
+        .await
+        .unwrap();
     let r = models::model("articles").unwrap().resource;
     let user = models::CurrentUser::new(1, &full_stack_engine::structs::DefaultRole::Admin);
     let me = models::Access::user(&user);

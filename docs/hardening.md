@@ -108,6 +108,46 @@ Secrets are `secrecy::SecretString`: no `Debug`, no `Display`, so `JWT_SECRET`
 and `SMTP_PASS` cannot reach a log line or a telemetry backend by accident.
 Reading one is an explicit `.expose_secret()` that shows up in review.
 
+### Who is the client: `TRUSTED_PROXIES`
+
+Every per-IP rate limit and the request span's `client.address` key on one
+answer to "who sent this" (`rate_limiter::client_ip`). That answer used to be
+the right-most `X-Forwarded-For` entry, else `X-Real-IP`, else the peer —
+from **anyone**. A client that reached the app port directly therefore chose
+its own bucket on every request, and with it an unlimited number of login
+attempts.
+
+Now the forwarding headers are read only when the TCP peer is one of the
+operator's own proxies, listed in `TRUSTED_PROXIES`: comma-separated IPv4/IPv6
+addresses and CIDR ranges, e.g.
+
+```
+TRUSTED_PROXIES=10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,fc00::/7
+```
+
+For such a peer, `X-Forwarded-For` is walked from the right (each proxy appends
+the address it accepted the connection from), skipping entries that are
+themselves trusted proxies; the first one that is not is the client. Anything
+further left was written by that client and is never reached. Without a usable
+entry it falls back to `X-Real-IP`, then to the peer; an entry that is not an
+address stops the walk rather than stepping past it into client-written values.
+IPv4-mapped IPv6 peers (`::ffff:10.0.0.2`) match IPv4 ranges, and IPv6 clients
+are still bucketed per `/56`.
+
+- **Unset trusts nobody** (the default, the safe direction): every request is
+  keyed on its peer address.
+- **An app behind a reverse proxy must set it** — the proxy's address, or the
+  private ranges of the container network when the app port is not published
+  (the line above). Otherwise every visitor arrives from the proxy's address
+  and shares its buckets: twenty logins at once for the whole site, and anyone
+  can spend any account's login attempts. That is an outage noticed on the
+  first busy day, which is why it is the failure mode chosen over the silent
+  hole it replaces.
+- Never list addresses you do not control: a trusted peer can claim to be
+  anyone.
+- An entry that is neither an address nor a range is a boot error, reported
+  with every other configuration problem.
+
 ## Health probes
 
 | Route | Checks | Use |
@@ -137,8 +177,34 @@ The cost is stated plainly: **every** write to `users.sessions_valid_after`, and
 every user deletion, must be followed by
 `auth::invalidate_session_cache(user_id)`, or revocation silently becomes
 "revocation within 5 seconds". Prefer `auth::revoke_sessions(db, user_id)`, which
-does both halves and cannot be half-called. The framework's five revocation
-sites all do this.
+does both halves and cannot be half-called. The framework's six revocation
+sites (logout, password reset, email change, role change, account deletion,
+user deletion) all do this.
+
+### The cache cannot roll back
+
+A lookup reads the cutoff and *then* caches it. Formerly a lookup that read
+the old cutoff just before a revocation could cache it just after the
+revocation dropped the entry, and the revoked tokens worked for up to five more
+seconds — "effective immediately" was not true under concurrency. Every
+invalidation now bumps a generation counter; a lookup notes the generation
+before its read and caches only if it is unchanged, under the same lock as the
+bump. A lookup racing a revocation therefore skips caching (one extra read
+later), and never caches a stale value. `a_lookup_that_raced_a_revocation_cannot_cache_the_old_cutoff`
+replays the interleaving.
+
+### Logout revokes
+
+`/logout` used to clear the cookie and nothing else: the token itself stayed
+valid until it expired, so a copy — from a shared machine, a proxy log, a
+browser extension — kept working after "log out". Logout now calls
+`revoke_sessions` when the request carries a session that is still accepted.
+
+Revocation is a per-user cutoff, so **logging out ends the account's sessions
+on every device**. There is no per-session revocation to offer instead. A token
+that is already revoked cannot trigger it: someone holding a stolen,
+since-revoked token cannot sign its owner out of the sessions they started
+afterwards.
 
 ### A hole closed on the way
 
@@ -154,6 +220,78 @@ minted in that same second is now rejected even if it was issued after the
 revocation. That fails closed instead of open. In practice a user takes more than
 a second to get back through `/logout` and `/login`; if it happens they log in
 again and succeed.
+
+## Credentials at rest and in use
+
+### Single-use tokens are stored hashed
+
+Password-reset, email-verification and email-change links carry a random token
+(now 256 bits, URL-safe base64). The `users` table used to store that token as
+is, so a leaked database or backup was a list of working account-takeover
+links. It now stores only the token's SHA-256 (`auth::hash_token`); a
+presented token is hashed and compared. A fast hash is right here, unlike for
+passwords: with 256 random bits there is no dictionary for a salt or a slow
+hash to defeat. Expiry (24 h) and single use (the row's token is cleared when
+consumed) are unchanged.
+
+- **Tokens issued before the upgrade stop working** — the stored
+  plaintext matches no hashed lookup. They expire within a day anyway; users
+  request a new link.
+- **Apps must not write `reset_token` themselves** (an app that creates an
+  account for someone and mails a set-password link, say). A raw value in the
+  column matches no link. `auth::issue_reset_token(db, user_id)` stores the
+  hash and expiry and returns the raw token to put in the link
+  (`{base_url}/reset-password?token=…`).
+
+### Argon2 off the async workers
+
+Argon2id here costs 19 MiB and two passes — tens of milliseconds of CPU in a
+release build. The auth module used to run it inline on the actix worker, so
+every login stalled every other connection on that worker for as long.
+`auth::hash_password_async` / `verify_password_async` run it on Tokio's
+blocking pool behind a process-wide semaphore of `min(cores, 4)` permits
+(`MAX_CONCURRENT_HASHES`): more concurrent hashes than cores finish no sooner,
+they only stack memory. The permit travels with the blocking task, so a client
+that disconnects mid-login does not free a slot while its hash still runs.
+They work on any Tokio runtime (an actix worker, a cron job) and fall back to
+inline hashing outside one. Every framework path uses them, including the
+dummy-hash verification that keeps a login for an unknown address as slow as a
+wrong password. The blocking `hash_password` / `verify_password` remain for
+synchronous code (the `--hash-password` flag).
+
+### Auth rate limits
+
+Per client address, everyone behind one NAT — an event's Wi-Fi — is one
+client. The old one-request-per-10-seconds on login (and one reset mail an hour
+on forgot-password) let one person in at a time. The limits are now sized for a
+crowd per address, and login and forgot-password add a strict limit per
+address **and** email, so guessing one account's password from one address
+stays slow:
+
+| Route | Per address | Per address + email |
+|---|---|---|
+| `POST /login` | 20 at once, then 1 / 3 s | 5 at once, then 1 / min |
+| `POST /register` | 20 at once, then 1 / 15 s | — |
+| `POST /forgot-password` | 10 at once, then 10 / h | 2 at once, then 1 / 15 min |
+| `POST /reset-password` | 20 at once, then 1 / 3 s | — |
+
+The per-account bucket is keyed by address too, so a stranger cannot lock a
+user out by spending their attempts from elsewhere. It is checked before any
+database or Argon2 work, and for unknown addresses as well, so it reveals
+nothing about which accounts exist. `auth_rate_limiter()` itself keeps its
+one-per-10-seconds for apps that use it.
+
+### User administration cannot escalate
+
+`users.write` used to stop only the admin role: a holder could give anyone —
+itself included — any other role, `admin_settings.write` and all. Now an actor
+may assign only a role whose permissions it holds itself (`Role::is_covered_by`;
+an admin holds all), may not change its own role (not even an admin — that is
+how an app loses its last one), and may not change or delete an account whose
+current role carries a permission it lacks. A role name no role has is a `400`,
+parsed with `Role::try_from_role_str`; `define_roles!` no longer contains an
+`unreachable!()` that a crafted role string could reach, and a role set without
+a `["none"]` role is a compile error instead.
 
 ## OpenAPI
 
@@ -250,8 +388,9 @@ What the replacement does, and what it has to get right:
   must not cost a template render, which is the work being shed.
 
 Verified against a running server: the configured burst is honoured and the next
-request is refused with `Retry-After`, `/api` stays unmetered, `POST /login` is
-one per ten seconds, and a different `X-Forwarded-For` gets its own bucket.
+request is refused with `Retry-After`, `/api` stays unmetered, and — now only
+from a `TRUSTED_PROXIES` peer — a different `X-Forwarded-For` gets its own
+bucket.
 
 **Versions 8.1.0 and earlier still carry the GPL dependency.** Upgrading to
 9.0.0 is what resolves it for a downstream binary.

@@ -8,7 +8,7 @@ use syn::Token;
 use syn::parse::{Parse, ParseStream};
 use syn::spanned::Spanned;
 
-use crate::{filter, lookup};
+use crate::{bind, filter, lookup};
 
 pub struct UpdateInput {
     table_ident: syn::Ident,
@@ -53,10 +53,11 @@ impl Parse for UpdateInput {
 pub fn expand(input: &UpdateInput) -> syn::Result<TokenStream> {
     let table = lookup::load_table(&input.table_ident.to_string(), input.table_ident.span())?;
 
-    // SET values are evaluated in the caller scope as owned locals (no `?`,
-    // no capture of surrounding variables by the async block); the fallible
-    // json/enum conversions then run *inside* the async block, where `?`
-    // targets the query's Result.
+    // SET values are evaluated in the caller scope as owned locals of the
+    // field's own type (no `?`, no capture of surrounding variables by the
+    // async block; a mistyped value is a compile error, see `bind`); the
+    // fallible json/enum conversions then run *inside* the async block,
+    // where `?` targets the query's Result.
     let mut raw_locals: Vec<TokenStream> = Vec::new();
     let mut conv_locals: Vec<TokenStream> = Vec::new();
     let mut args: Vec<syn::Ident> = Vec::new();
@@ -86,7 +87,8 @@ pub fn expand(input: &UpdateInput) -> syn::Result<TokenStream> {
 
         let raw = format_ident!("__raw{i}");
         let out = format_ident!("__set{i}");
-        raw_locals.push(quote! { let #raw = #value; });
+        let typed = bind::assigned(&input.table_ident, column, value);
+        raw_locals.push(quote! { let #raw = #typed; });
 
         // json/enum values need the same conversions the derive applies.
         if column.json {
@@ -116,7 +118,7 @@ pub fn expand(input: &UpdateInput) -> syn::Result<TokenStream> {
         ));
     }
 
-    let compiled = filter::compile(&input.filter, &table, None)?;
+    let compiled = filter::compile(&input.filter, &table, &input.table_ident, None)?;
     let where_clause = if compiled.sql.is_empty() {
         String::new()
     } else {

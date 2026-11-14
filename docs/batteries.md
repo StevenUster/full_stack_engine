@@ -295,6 +295,19 @@ parameters the app verifies with, which a separate tool can drift away from:
 ./myapp --hash-password 'hunter2'
 ```
 
+In code, hash and verify with `hash_password_async` / `verify_password_async`
+(prelude) from anything async — a handler, a cron job, a startup hook. They run
+Argon2 on Tokio's blocking pool, at most `min(cores, 4)` at once; the blocking
+`hash_password` / `verify_password` stall every connection of the actix worker
+for the length of a hash and are for synchronous code only.
+
+A "set your password" link for an account the app created on someone's behalf
+comes from `auth::issue_reset_token(&db, user_id)`, which stores the token's
+hash and expiry and returns the raw token for the link
+(`{base_url}/reset-password?token=…`, consumed once by the auth module). Never
+write `users.reset_token` directly: only hashes are stored, so a raw value
+there matches nothing.
+
 `dev::preview_mail` renders one email template with sample data and real
 translations, and optionally sends it. Config validation, locale layering,
 theme loading and the SMTP transport are the framework's; the template list and

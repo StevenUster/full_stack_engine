@@ -76,8 +76,9 @@ stdout and forwarded it to every telemetry backend. That is the main reason
 `FseRootSpan` exists; the second is that the stock builder takes the client IP
 from `realip_remote_addr()`, which trusts the *left-most* `X-Forwarded-For`
 entry and is therefore client-spoofable. `FseRootSpan` reuses the rate limiter's
-resolver (right-most entry), so `client.address` and the rate-limit key are the
-same address.
+resolver — the TCP peer, or, only when the peer is one of the `TRUSTED_PROXIES`,
+the client that proxy reported — so `client.address` and the rate-limit key are
+the same address.
 
 `tests/observability_http.rs` holds these as assertions: a request carrying a
 reset token, a bearer token and a session cookie goes through the real

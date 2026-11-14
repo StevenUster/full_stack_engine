@@ -218,12 +218,14 @@ pub fn expand(item: &syn::ItemStruct) -> syn::Result<TokenStream> {
                 ::fse_orm::SelectBuilder::new(Self::TABLE)
             }
 
-            /// Dynamic (unchecked) partial UPDATE.
+            /// Dynamic (unchecked) partial UPDATE. Refuses to run without a
+            /// `filter` unless `.all_rows()` asks for every row.
             pub fn update_set() -> ::fse_orm::UpdateBuilder {
                 ::fse_orm::UpdateBuilder::new(Self::TABLE)
             }
 
-            /// Dynamic (unchecked) DELETE.
+            /// Dynamic (unchecked) DELETE. Refuses to run without a
+            /// `filter` unless `.all_rows()` asks for every row.
             pub fn delete_where() -> ::fse_orm::DeleteBuilder {
                 ::fse_orm::DeleteBuilder::new(Self::TABLE)
             }

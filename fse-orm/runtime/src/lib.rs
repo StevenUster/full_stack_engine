@@ -5,9 +5,13 @@
 
 pub use fse_orm_macros::{DbEnum, Table, count, delete, find, find_one, find_page, insert, update};
 
+pub mod bind;
 pub mod builder;
 pub mod column;
 
+#[doc(hidden)]
+pub use bind::__private;
+pub use bind::IntoColumn;
 pub use builder::{DeleteBuilder, SelectBuilder, UpdateBuilder};
 pub use column::{Bindable, Col, Cond, Order};
 
@@ -21,6 +25,31 @@ use serde::de::DeserializeOwned;
 pub struct Page<T> {
     pub rows: Vec<T>,
     pub total: i64,
+}
+
+/// Starts a write transaction that takes SQLite's write lock up front:
+/// `BEGIN IMMEDIATE` instead of the plain (deferred) `BEGIN` of
+/// `pool.begin()`.
+///
+/// A deferred transaction starts as a reader and asks for the write lock
+/// at its first write. If another connection committed a write in
+/// between, SQLite cannot upgrade it and fails with `SQLITE_BUSY` at once
+/// — `busy_timeout` does not wait here, because waiting could deadlock.
+/// So a read-then-write transaction (look a row up, then change it) fails
+/// sporadically under concurrent writers. Asking for the lock at `BEGIN`
+/// makes such a transaction wait its turn (up to `busy_timeout`) like any
+/// single write, and keeps what it read valid until it commits. Use it for
+/// every transaction that writes; plain `begin()` is right for read-only
+/// ones.
+///
+/// # Errors
+///
+/// The pool's or the database's error, e.g. `SQLITE_BUSY` once
+/// `busy_timeout` has passed without getting the write lock.
+pub async fn begin_immediate(
+    pool: &sqlx::SqlitePool,
+) -> sqlx::Result<sqlx::Transaction<'static, sqlx::Sqlite>> {
+    pool.begin_with("BEGIN IMMEDIATE").await
 }
 
 /// Decode a `#[orm(json)]` column (stored as TEXT) back into its Rust type.

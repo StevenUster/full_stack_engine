@@ -1,0 +1,16 @@
+---
+import { ssr } from "fse-ssr/ssr";
+
+const { rows, page } = ssr<{ rows: { title: string }[]; page: number }>();
+const one = 1;
+---
+
+<ol>{rows.map((row, i) => <li>{i + 1}</li>)}</ol>
+<a id="prev" href={`?page=${page - 1}`}>prev</a>
+<a id="next" href={"?page=" + (page + one)}>next</a>
+<span id="ops">{page * 2}|{page / 2}|{page % 2}|{(page + 1) * 2}|{page - (1 + 1)}|{-page}|{page - -1}</span>
+<span id="length">{rows.length - 1}|{2 * rows.length}</span>
+{page - 1 > 0 && <b>HASPREV</b>}
+{page - 3 ? <b>NONZERO</b> : <b>ZERO</b>}
+<span id="concat">{"#" + page}|{page + "!"}|{`${page}${page}`}</span>
+<span id="js">{1 + 2}|{"a" + "b"}|{-one}</span>

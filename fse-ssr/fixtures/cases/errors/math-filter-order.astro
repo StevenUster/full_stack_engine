@@ -1,0 +1,6 @@
+---
+import { ssr } from "fse-ssr/ssr";
+const { rows, total } = ssr<{ rows: string[]; total: number }>();
+---
+
+<p>{total - rows.length}</p>

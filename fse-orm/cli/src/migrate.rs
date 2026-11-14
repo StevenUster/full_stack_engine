@@ -1,11 +1,18 @@
 //! The `fse migrate` flow: parse the tables folder, diff against the
 //! snapshot, write a plain sqlx migration, then apply everything pending.
 //!
-//! The snapshot is updated at *generation* time: it records the schema the
-//! generated migrations produce, while the database's `_sqlx_migrations`
-//! table tracks what has been applied. So an aborted apply, or the
-//! edit-the-TODO-then-rerun flow, never generates the same migration twice —
-//! rerunning just applies what is pending.
+//! The snapshot records the schema the generated migrations produce, while
+//! the database's `_sqlx_migrations` table tracks what has been applied. It
+//! is written together with the migration file, so the edit-the-TODO-then-
+//! rerun flow never generates the same migration twice — rerunning just
+//! applies what is pending.
+//!
+//! But a migration generated *and* applied in the same run that fails to
+//! apply is undone: its file is removed and the previous snapshot restored
+//! (sqlx applies each migration in a transaction, so the database is
+//! untouched too). Otherwise the snapshot would claim a schema the database
+//! never reached, and a rerun after fixing the cause — the data, or the
+//! struct — would diff against it and never regenerate the migration.
 
 use std::fs;
 use std::io::Write;
@@ -119,6 +126,8 @@ pub async fn run(root: &Path, opts: &MigrateOpts) -> Result<MigrateOutcome> {
         generated: None,
         needs_manual_edit: false,
     };
+    // The migration written by this run, to undo if it fails to apply.
+    let mut generated: Option<Generated> = None;
 
     if let Some(migration) = diff_schemas(&old_schema, &new_schema)? {
         println!("Schema change: {}\n", migration.summary);
@@ -143,20 +152,27 @@ pub async fn run(root: &Path, opts: &MigrateOpts) -> Result<MigrateOutcome> {
             next_version(&migrations_dir)?,
             slug_or_default(&migration.filename_slug()),
         ));
+        let previous_snapshot = fs::read(&snapshot_path).ok();
         fs::write(&file, &migration.sql)
             .wrap_err_with(|| format!("cannot write {}", file.display()))?;
         write_snapshot(&snapshot_path, &new_snapshot)?;
         println!("wrote {}", file.display());
 
         outcome.needs_manual_edit = migration.needs_manual_edit;
-        outcome.generated = Some(file);
+        outcome.generated = Some(file.clone());
         if migration.needs_manual_edit {
             println!(
-                "\nThe migration contains a TODO (a new NOT NULL column needs a backfill).\n\
-                 Edit the file, then run `fse migrate` again to apply it."
+                "\nThe migration needs a manual edit: see the TODO at the top and replace\n\
+                 every fse_todo(...) placeholder (it fails on every database until you do).\n\
+                 Then run `fse migrate` again to apply it."
             );
             return Ok(outcome);
         }
+        generated = Some(Generated {
+            file,
+            snapshot_path: snapshot_path.clone(),
+            previous_snapshot,
+        });
     } else {
         // Keep the snapshot in existence even when nothing changed (first
         // run of an app whose migrations already match its structs), and
@@ -171,7 +187,7 @@ pub async fn run(root: &Path, opts: &MigrateOpts) -> Result<MigrateOutcome> {
         return Ok(outcome);
     }
 
-    apply_pending(root, &cfg, opts, &migrations_dir).await?;
+    apply_pending(root, &cfg, opts, &migrations_dir, generated.as_ref()).await?;
 
     if !opts.no_prepare {
         crate::prepare::run(root, &cfg, opts.database_url.as_deref())?;
@@ -358,6 +374,28 @@ fn next_version(migrations_dir: &Path) -> Result<u64> {
     Ok(version)
 }
 
+/// A migration this run wrote, and the snapshot it replaced.
+struct Generated {
+    file: PathBuf,
+    snapshot_path: PathBuf,
+    /// The snapshot file's bytes before this run; `None` if there was none.
+    previous_snapshot: Option<Vec<u8>>,
+}
+
+impl Generated {
+    /// Removes the migration file and restores the snapshot, as if this run
+    /// had never generated anything.
+    fn undo(&self) -> Result<()> {
+        fs::remove_file(&self.file)
+            .wrap_err_with(|| format!("cannot remove {}", self.file.display()))?;
+        match &self.previous_snapshot {
+            Some(bytes) => fs::write(&self.snapshot_path, bytes),
+            None => fs::remove_file(&self.snapshot_path),
+        }
+        .wrap_err_with(|| format!("cannot restore {}", self.snapshot_path.display()))
+    }
+}
+
 fn slug_or_default(slug: &str) -> &str {
     if slug.is_empty() { "schema" } else { slug }
 }
@@ -386,6 +424,7 @@ async fn apply_pending(
     cfg: &OrmConfig,
     opts: &MigrateOpts,
     migrations_dir: &Path,
+    generated: Option<&Generated>,
 ) -> Result<()> {
     if !migrations_dir.exists() {
         return Ok(());
@@ -419,7 +458,25 @@ async fn apply_pending(
     let migrator = sqlx::migrate::Migrator::new(migrations_dir.to_path_buf())
         .await
         .wrap_err("invalid migrations folder")?;
-    migrator.run(&pool).await.wrap_err("migration failed")?;
+    if let Err(error) = migrator.run(&pool).await {
+        pool.close().await;
+        // The migration this run generated is the newest one and sqlx stops
+        // at the first failure, so it was not applied (whether it failed
+        // itself or an older pending one did): undo the generation so the
+        // rerun diffs against what the database really has.
+        let Some(generated) = generated else {
+            return Err(error).wrap_err("migration failed");
+        };
+        generated
+            .undo()
+            .wrap_err("migration failed, and undoing its generation failed too")?;
+        return Err(error).wrap_err(format!(
+            "migration failed, nothing was changed: {} was removed and the schema snapshot \
+             restored. Fix the cause (the data, or the struct) and rerun `fse migrate` to \
+             generate it again",
+            generated.file.display()
+        ));
+    }
 
     let violations: Vec<(String, Option<i64>, String)> =
         sqlx::query_as("SELECT \"table\", rowid, parent FROM pragma_foreign_key_check")

@@ -212,3 +212,60 @@ async fn pagination_and_writes() {
     assert_eq!(deleted, 1);
     assert_eq!(Product::find().count(&db).await.unwrap(), 3);
 }
+
+/// An UPDATE/DELETE whose filters all ended up absent (the runtime-composed
+/// case: every `if` skipped) must fail, not hit every row.
+#[tokio::test]
+async fn unfiltered_writes_need_all_rows() {
+    let db = setup().await;
+
+    let search: Option<&str> = None;
+    let mut update = Product::update_set().set(Product::PRICE, 0.0);
+    if let Some(slug) = search {
+        update = update.filter(Product::SLUG.eq(slug));
+    }
+    let err = update.execute(&db).await.unwrap_err();
+    assert!(matches!(err, sqlx::Error::InvalidArgument(_)), "{err:?}");
+    assert!(err.to_string().contains(".all_rows()"), "{err}");
+
+    let mut delete = Product::delete_where();
+    if let Some(slug) = search {
+        delete = delete.filter(Product::SLUG.eq(slug));
+    }
+    let err = delete.execute(&db).await.unwrap_err();
+    assert!(matches!(err, sqlx::Error::InvalidArgument(_)), "{err:?}");
+
+    // Nothing was touched.
+    assert_eq!(Product::find().count(&db).await.unwrap(), 4);
+    assert_eq!(
+        Product::find()
+            .filter(Product::PRICE.eq(0.0))
+            .count(&db)
+            .await
+            .unwrap(),
+        0
+    );
+
+    // Explicitly requested, it runs over every row.
+    let updated = Product::update_set()
+        .set(Product::ACTIVE, false)
+        .all_rows()
+        .execute(&db)
+        .await
+        .unwrap();
+    assert_eq!(updated, 4);
+    // all_rows() with a filter still filters.
+    let deleted = Product::delete_where()
+        .all_rows()
+        .filter(Product::SLUG.eq("mug"))
+        .execute(&db)
+        .await
+        .unwrap();
+    assert_eq!(deleted, 1);
+    let deleted = Product::delete_where()
+        .all_rows()
+        .execute(&db)
+        .await
+        .unwrap();
+    assert_eq!(deleted, 3);
+}

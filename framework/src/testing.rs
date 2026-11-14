@@ -37,6 +37,9 @@ pub fn config(jwt_secret: &str) -> Config {
         },
         currency: None,
         cors: CorsConfig::Disabled,
+        // Trust nobody, like an unset `TRUSTED_PROXIES`: every request is
+        // keyed on its peer address, which `TestCall` makes fresh per request.
+        trusted_proxies: crate::rate_limiter::TrustedProxies::default(),
     }
 }
 
@@ -355,7 +358,9 @@ impl TestApp {
         // revocations.
         static NEXT_ID: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(1_000_000);
         let fresh_id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let hash = crate::auth::hash_password(TEST_PASSWORD).expect("argon2 hashing");
+        let hash = crate::auth::hash_password_async(TEST_PASSWORD)
+            .await
+            .expect("argon2 hashing");
         let id: i64 = sqlx::query_scalar(
             "INSERT INTO users (id, email, password, role, sessions_valid_after) \
              VALUES (?, ?, ?, ?, 0) \

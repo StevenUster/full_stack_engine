@@ -1,6 +1,6 @@
 [package]
 name = "full_stack_engine"
-version = "13.0.0"
+version = "14.0.0"
 edition = "2024"
 description = "A lightweight, opinionated Rust web framework built on top of Actix-web, SQLx, and Tera."
 license = "MIT OR Apache-2.0"
@@ -18,11 +18,11 @@ path = "src/lib.rs"
 [dependencies]
 # The fse ORM ships with the framework: schema-driven migrations plus
 # compile-time-checked queries (see the prelude re-exports).
-fse-orm = { version = "0.5.0", path = "../fse-orm/runtime" }
+fse-orm = { version = "0.6.0", path = "../fse-orm/runtime" }
 # `#[model]`: re-parses structs with fse-schema, validates the app
 # attributes and registers the model via inventory for boot-time routes.
-full_stack_engine_macros = { version = "0.5.0", path = "macros" }
-fse-schema = { version = "0.5.0", path = "../fse-orm/schema" }
+full_stack_engine_macros = { version = "0.6.0", path = "macros" }
+fse-schema = { version = "0.6.0", path = "../fse-orm/schema" }
 inventory = "0.3"
 actix-web = "4.12.1"
 actix-files = "0.7.4"
@@ -156,7 +156,18 @@ ctrlc = "3.5.2"
 chromiumoxide = { version = "0.9", default-features = false, features = [
     "bytes",
 ], optional = true }
-tokio = { version = "1", features = ["sync", "time", "rt"], optional = true }
+# Argon2 runs on the blocking pool behind a semaphore (`auth::hash_password_async`),
+# so a login never stalls the other connections of its actix worker. Already in
+# the tree through actix-rt and sqlx; `rt` for `spawn_blocking`, `sync` for the
+# semaphore, `time` for the `pdf` renderer's timeouts.
+tokio = { version = "1", features = ["sync", "time", "rt"] }
+# Single-use tokens (password reset, email verification, email change) are
+# stored as their SHA-256, so a leaked database or backup holds no working
+# links. Already in the tree through sqlx.
+sha2 = "0.10.9"
+# CIDR ranges for `TRUSTED_PROXIES` (see `rate_limiter::TrustedProxies`).
+# Already in the tree through reqwest/hyper-util.
+ipnet = "2.12.2"
 
 [features]
 default = []
@@ -173,12 +184,12 @@ otel = [
 sentry = ["dep:sentry"]
 # HTML -> PDF via headless Chromium (see `pdf`). Requires a Chromium binary at
 # runtime; point `CHROME` at it.
-pdf = ["dep:chromiumoxide", "dep:tokio"]
+pdf = ["dep:chromiumoxide"]
 
 [build-dependencies]
 # The build script creates the integration tests' scratch database from the
 # #[model] structs in tests/ (see build.rs).
-fse-schema = { version = "0.5.0", path = "../fse-orm/schema" }
+fse-schema = { version = "0.6.0", path = "../fse-orm/schema" }
 sqlx = { version = "0.8", features = ["sqlite", "runtime-tokio"] }
 tokio = { version = "1", features = ["rt"] }
 

@@ -45,7 +45,10 @@ const SSR_SPECIFIER = `${PKG_NAME}/ssr`;
 const HELPERS = [
   "__fseChunk",
   "__fseAddAttribute",
+  "__fseSetHtml",
   "__fseBin",
+  "__fseMath",
+  "__fseUnary",
   "__fseLogic",
   "__fseCond",
   "__fseNot",
@@ -54,6 +57,17 @@ const HELPERS = [
 ];
 
 const BIN_OPS = new Set(["===", "!==", "==", "!=", "<", "<=", ">", ">="]);
+const MATH_OPS = new Set(["+", "-", "*", "/", "%", "**"]);
+// `a += b` → `a = __fseMath("+", a, b)`, for plain variables only (a member
+// target would be evaluated twice).
+const MATH_ASSIGN_OPS = new Map([
+  ["+=", "+"],
+  ["-=", "-"],
+  ["*=", "*"],
+  ["/=", "/"],
+  ["%=", "%"],
+  ["**=", "**"],
+]);
 
 /** True if the expression awaits/yields at its own function level (thunking it would be invalid). */
 function containsAwaitOrYield(path) {
@@ -82,12 +96,14 @@ export function transformAstroModule(code) {
 
   let renderLocal = null;
   let addAttributeLocal = null;
+  let unescapeHTMLLocal = null;
   for (const node of ast.program.body) {
     if (node.type === "ImportDeclaration" && node.source.value === "astro/compiler-runtime") {
       for (const spec of node.specifiers) {
         if (spec.type === "ImportSpecifier" && spec.imported.type === "Identifier") {
           if (spec.imported.name === "render") renderLocal = spec.local.name;
           if (spec.imported.name === "addAttribute") addAttributeLocal = spec.local.name;
+          if (spec.imported.name === "unescapeHTML") unescapeHTMLLocal = spec.local.name;
         }
       }
     }
@@ -116,26 +132,38 @@ export function transformAstroModule(code) {
     },
     CallExpression(path) {
       const callee = path.node.callee;
-      if (
-        addAttributeLocal &&
-        callee.type === "Identifier" &&
-        callee.name === addAttributeLocal &&
-        !injected.has(path.node)
-      ) {
-        path.node.callee = t.identifier("__fseAddAttribute");
+      if (callee.type !== "Identifier" || injected.has(path.node)) return;
+      // `set:html={…}` compiles to `unescapeHTML(…)`: the one place a page
+      // writes Tera itself, kept live by `__fseSetHtml`.
+      const helper =
+        addAttributeLocal && callee.name === addAttributeLocal
+          ? "__fseAddAttribute"
+          : unescapeHTMLLocal && callee.name === unescapeHTMLLocal
+            ? "__fseSetHtml"
+            : null;
+      if (helper) {
+        path.node.callee = t.identifier(helper);
         injected.add(path.node);
         used = true;
       }
     },
     BinaryExpression(path) {
-      if (!BIN_OPS.has(path.node.operator)) return;
-      if (path.node.left.type === "PrivateName") return;
+      const { operator, left, right } = path.node;
+      if (left.type === "PrivateName") return;
+      const helper = BIN_OPS.has(operator) ? "__fseBin" : MATH_OPS.has(operator) ? "__fseMath" : null;
+      if (!helper) return;
+      path.replaceWith(helperCall(helper, [t.stringLiteral(operator), left, right]));
+    },
+    AssignmentExpression(path) {
+      const op = MATH_ASSIGN_OPS.get(path.node.operator);
+      if (!op || path.node.left.type !== "Identifier") return;
+      const target = path.node.left;
       path.replaceWith(
-        helperCall("__fseBin", [
-          t.stringLiteral(path.node.operator),
-          path.node.left,
-          path.node.right,
-        ]),
+        t.assignmentExpression(
+          "=",
+          target,
+          helperCall("__fseMath", [t.stringLiteral(op), t.cloneNode(target), path.node.right]),
+        ),
       );
     },
     LogicalExpression(path) {
@@ -165,9 +193,14 @@ export function transformAstroModule(code) {
       );
     },
     UnaryExpression(path) {
-      if (path.node.operator !== "!") return;
       if (injected.has(path.node)) return;
-      path.replaceWith(helperCall("__fseNot", [path.node.argument]));
+      const { operator, argument } = path.node;
+      if (operator === "!") {
+        path.replaceWith(helperCall("__fseNot", [argument]));
+      } else if (operator === "-" || operator === "+") {
+        if (argument.type === "NumericLiteral" || argument.type === "BigIntLiteral") return;
+        path.replaceWith(helperCall("__fseUnary", [t.stringLiteral(operator), argument]));
+      }
     },
     // SSR values are only meaningful inside the template; a build-time `if`
     // testing one would silently take the truthy branch, so fail loudly.
@@ -583,6 +616,17 @@ function copyDir(from, to) {
   }
 }
 
+/** Every `.html` file under `dir`. */
+function walkHtml(dir) {
+  const out = [];
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const path = join(dir, entry.name);
+    if (entry.isDirectory()) out.push(...walkHtml(path));
+    else if (entry.name.endsWith(".html")) out.push(path);
+  }
+  return out;
+}
+
 /** All page files under `dir`, as root-relative paths ("fse/list.astro"). */
 function walkPages(dir, prefix = "") {
   const out = [];
@@ -695,8 +739,14 @@ export default function fseSsr(options = {}) {
   return {
     name: PKG_NAME,
     hooks: {
-      "astro:config:setup": ({ config, updateConfig, injectRoute, logger }) => {
+      "astro:config:setup": ({ config, updateConfig, injectRoute, addMiddleware, logger }) => {
         rootDir = fileURLToPath(config.root);
+        // Every rendered page passes through it, so the page's own `{{`, `{%`
+        // and `{#` become text and fse-ssr's tags become Tera (see src/tera.ts).
+        addMiddleware({
+          entrypoint: fileURLToPath(new URL("./dist/middleware.js", import.meta.url)),
+          order: "pre",
+        });
         const appRoot = appRootOf(rootDir);
         const locales = options.locales ?? `${appRoot}/locales`;
         const modulesDir = resolve(rootDir, options.modulesDir ?? `${appRoot}/.fse/modules`);
@@ -765,6 +815,17 @@ export default function fseSsr(options = {}) {
         }
       },
       "astro:build:done": ({ dir, logger }) => {
+        // A page that skipped the middleware would still hold fse-ssr's
+        // placeholders instead of Tera tags: fail rather than ship it.
+        const unfinished = walkHtml(fileURLToPath(dir)).filter((file) =>
+          /[\uFDD0-\uFDD9]/.test(readFileSync(file, "utf8")),
+        );
+        if (unfinished.length) {
+          throw new Error(
+            `${PKG_NAME}: ${unfinished.map((f) => relative(fileURLToPath(dir), f)).join(", ")} ` +
+              "did not pass through the fse-ssr middleware (its Tera tags are unfinished).",
+          );
+        }
         for (const module of modules.filter((m) => m.publicDir)) {
           copyDir(module.publicDir, join(fileURLToPath(dir), "modules", module.name));
         }

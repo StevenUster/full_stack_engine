@@ -13,6 +13,9 @@ services:
       - SMTP_USER=${SMTP_USER}
       - SMTP_PASS=${SMTP_PASS}
       - EMAIL_VERIFICATION_ENABLED=${EMAIL_VERIFICATION_ENABLED}
+      # The reverse proxy in front of this container (see .example.env). Behind
+      # one it must be set, or every visitor shares the proxy's rate limits.
+      - TRUSTED_PROXIES=${TRUSTED_PROXIES:-}
       # Observability. All optional — see .example.env. Unset means: log at
       # `info` as JSON to stdout (where the container runtime collects it) and
       # export nothing. `:-` keeps compose from warning about unset variables.

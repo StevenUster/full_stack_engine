@@ -1,0 +1,8 @@
+---
+// A server-side choice read as data at build time used to render nothing.
+import { ssr } from "fse-ssr/ssr";
+const { event, fallback } = ssr<{ event: { name: string } | null; fallback: { name: string } }>();
+const chosen = event !== null ? event : fallback;
+---
+
+<h1>{chosen.name}</h1>

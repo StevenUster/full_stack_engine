@@ -146,7 +146,7 @@ async fn token(db: &SqlitePool, role: AppRole) -> Cookie<'static> {
 #[actix_web::test]
 async fn generated_crud_over_http() {
     let db = SqlitePool::connect(env!("DATABASE_URL")).await.unwrap();
-    Post::delete_where().execute(&db).await.unwrap();
+    Post::delete_where().all_rows().execute(&db).await.unwrap();
     let editor = token(&db, AppRole::Editor).await;
     let viewer = token(&db, AppRole::Viewer).await;
 

@@ -1,0 +1,26 @@
+---
+import { ssr } from "fse-ssr/ssr";
+import Presence from "../components/Presence.astro";
+
+const { item, user } = ssr<{
+  item: { deleted_at: string | null; count?: number | null; label: string };
+  user?: { sub: string };
+}>();
+// Plain JavaScript keeps its own semantics.
+const plain: string | null = null;
+const plainIsNull = plain === null;
+---
+
+<p>
+  {item.deleted_at === null && <b>ACTIVE</b>}
+  {item.deleted_at !== null ? <i>DELETED</i> : <i>LIVE</i>}
+  {item.count == null && <b>NOCOUNT</b>}
+  {item.count != undefined && <b>HASCOUNT</b>}
+  {user === undefined && <b>ANON</b>}
+  {user !== undefined && <b>SIGNEDIN</b>}
+  {null === item.deleted_at && <b>REVERSED</b>}
+  {item.deleted_at === null && item.count !== null && <b>BOTH</b>}
+  {!(item.count === null) && <b>NOTNULL</b>}
+  {plainIsNull ? <b>JS-OK</b> : <b>JS-BROKEN</b>}
+</p>
+<p id="presence"><Presence label={item.label} /><Presence /><Presence label={item.label ?? "none"} /></p>

@@ -1,6 +1,11 @@
 pub use crate::{
     AppData, Env, FrameworkApp, RenderError, RenderTplExt,
-    auth::{AuthUser, create_jwt, hash_password, read_jwt, verify_password},
+    // `*_async` in handlers and other async code (Argon2 on the blocking
+    // pool); the plain pair only in synchronous code — see `auth`.
+    auth::{
+        AuthUser, PasswordHashError, create_jwt, hash_password, hash_password_async, read_jwt,
+        verify_password, verify_password_async,
+    },
     config::{Config, CorsConfig, SmtpConfig},
     error::{AppError, AppResult, ErrorContext, ResultExt},
     i18n::{inject_locale_context, load_locale},
