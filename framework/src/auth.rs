@@ -351,8 +351,18 @@ const SESSION_CUTOFF_TTL: Duration = Duration::from_secs(5);
 /// One counter for all users, not one each: a revocation can only make a
 /// concurrent lookup for someone else skip caching (one more read later),
 /// never cache something stale, and it needs no per-user bookkeeping to bound.
+///
+/// # Why the key has a site
+///
+/// With tenancy every tenant has its own `users` table, so user 5 of one
+/// tenant is not user 5 of another: entries are keyed `(site, user_id)` —
+/// site 0 is the app's only database (no tenancy) or the platform database,
+/// a tenant's id otherwise. An invalidation drops the user id on *every*
+/// site, which over-invalidates (one more read) but never under-invalidates,
+/// and keeps [`invalidate_session_cache`] correct for callers that don't
+/// know which site they changed.
 struct SessionCache {
-    entries: moka::sync::Cache<i64, Option<i64>>,
+    entries: moka::sync::Cache<(u64, i64), Option<i64>>,
     generation: Mutex<u64>,
 }
 
@@ -364,17 +374,28 @@ impl SessionCache {
 
     /// Caches `cutoff` unless an invalidation happened since `seen` was read —
     /// in which case `cutoff` may predate a revocation and is left uncached.
-    fn store_if_current(&self, user_id: i64, cutoff: Option<i64>, seen: u64) {
+    fn store_if_current(&self, key: (u64, i64), cutoff: Option<i64>, seen: u64) {
         let generation = self.generation.lock().unwrap_or_else(PoisonError::into_inner);
         if *generation == seen {
-            self.entries.insert(user_id, cutoff);
+            self.entries.insert(key, cutoff);
         }
     }
 
     fn invalidate(&self, user_id: i64) {
         let mut generation = self.generation.lock().unwrap_or_else(PoisonError::into_inner);
         *generation = generation.wrapping_add(1);
-        self.entries.invalidate(&user_id);
+        // moka guarantees `get` no longer returns a matching entry once this
+        // returns, even though the entries themselves are evicted lazily.
+        if let Err(err) = self
+            .entries
+            .invalidate_entries_if(move |(_, id), _| *id == user_id)
+        {
+            // Unreachable: the cache is built with invalidation closures.
+            // Fall back to clearing everything rather than serving a stale
+            // cutoff.
+            tracing::error!(error = %err, "session cache invalidation failed; clearing it");
+            self.entries.invalidate_all();
+        }
     }
 }
 
@@ -384,12 +405,14 @@ fn session_cache() -> &'static SessionCache {
         entries: moka::sync::Cache::builder()
             .max_capacity(10_000)
             .time_to_live(SESSION_CUTOFF_TTL)
+            .support_invalidation_closures()
             .build(),
         generation: Mutex::new(0),
     })
 }
 
-/// Drops a user's cached cutoff so their next request re-reads it.
+/// Drops a user's cached cutoff so their next request re-reads it — the
+/// user id's entry on every site, with tenancy (see [`SessionCache`]).
 ///
 /// # Invariant
 ///
@@ -432,14 +455,20 @@ pub async fn revoke_sessions(db: &sqlx::SqlitePool, user_id: i64) -> Result<(), 
     Ok(())
 }
 
-/// The user's session cutoff, from cache when fresh.
+/// The user's session cutoff on `site` (the cache key: 0 for the app's only
+/// database or the platform's, a tenant's id otherwise), from cache when
+/// fresh.
 ///
 /// # Errors
 ///
 /// Returns the database error if the lookup fails. A failure is *not* cached.
-async fn session_cutoff(db: &sqlx::SqlitePool, user_id: i64) -> Result<Option<i64>, sqlx::Error> {
+async fn session_cutoff(
+    db: &sqlx::SqlitePool,
+    site: u64,
+    user_id: i64,
+) -> Result<Option<i64>, sqlx::Error> {
     let cache = session_cache();
-    if let Some(cached) = cache.entries.get(&user_id) {
+    if let Some(cached) = cache.entries.get(&(site, user_id)) {
         return Ok(cached);
     }
     // Noted *before* the read: an invalidation after this point may have
@@ -450,7 +479,7 @@ async fn session_cutoff(db: &sqlx::SqlitePool, user_id: i64) -> Result<Option<i6
             .bind(user_id)
             .fetch_optional(db)
             .await?;
-    cache.store_if_current(user_id, cutoff, seen);
+    cache.store_if_current((site, user_id), cutoff, seen);
     Ok(cutoff)
 }
 
@@ -467,10 +496,11 @@ async fn session_cutoff(db: &sqlx::SqlitePool, user_id: i64) -> Result<Option<i6
 /// column is signed) is treated as "no cutoff".
 pub(crate) async fn session_is_current(
     db: &sqlx::SqlitePool,
+    site: u64,
     user_id: i64,
     iat: u64,
 ) -> Result<bool, sqlx::Error> {
-    Ok(session_cutoff(db, user_id)
+    Ok(session_cutoff(db, site, user_id)
         .await?
         .is_some_and(|cutoff| iat > u64::try_from(cutoff).unwrap_or(0)))
 }
@@ -612,7 +642,7 @@ async fn check_session(req: &HttpRequest, user_id: i64, iat: u64) -> Result<(), 
 
     // Cached for `SESSION_CUTOFF_TTL`; this used to be a database
     // round-trip on every authenticated request.
-    if session_is_current(&data.db, user_id, iat)
+    if session_is_current(&data.db, 0, user_id, iat)
         .await
         .map_err(actix_web::error::ErrorInternalServerError)?
     {
@@ -929,10 +959,10 @@ mod tests {
         // ...the revocation lands in between...
         revoke_sessions(&pool, 4242).await.unwrap();
         // ...and the lookup tries to cache what it read.
-        cache.store_if_current(4242, stale, seen);
+        cache.store_if_current((0, 4242), stale, seen);
 
         assert!(
-            cache.entries.get(&4242).is_none(),
+            cache.entries.get(&(0, 4242)).is_none(),
             "a cutoff read before a revocation must not be cached after it"
         );
         assert!(
@@ -941,6 +971,27 @@ mod tests {
                 .is_err(),
             "the revoked token must be rejected at once"
         );
+    }
+
+    /// With tenancy one user id exists once per tenant database, so the cache
+    /// is keyed by site — and an invalidation, which callers make without
+    /// naming a site, must drop the id on every site.
+    #[test]
+    fn invalidation_drops_a_user_id_on_every_site() {
+        let cache = session_cache();
+        let seen = cache.generation();
+        for site in [0, 7, 8] {
+            cache.store_if_current((site, 5151), Some(1), seen);
+        }
+        cache.store_if_current((7, 5152), Some(1), seen);
+        assert_eq!(cache.entries.get(&(7, 5151)), Some(Some(1)));
+
+        invalidate_session_cache(5151);
+        for site in [0, 7, 8] {
+            assert!(cache.entries.get(&(site, 5151)).is_none(), "site {site}");
+        }
+        // Another user's entry on the same site is left alone.
+        assert_eq!(cache.entries.get(&(7, 5152)), Some(Some(1)));
     }
 
     #[actix_web::test]

@@ -395,7 +395,7 @@ async fn login_submit<R: Role>(
 /// owner out of the sessions they started since.
 async fn logout<R: Role>(data: web::Data<AppData>, req: HttpRequest) -> AppResult {
     if let Ok(claims) = crate::auth::read_jwt::<R>(&req)
-        && crate::auth::session_is_current(&data.db, claims.sub, claims.iat).await?
+        && crate::auth::session_is_current(&data.db, 0, claims.sub, claims.iat).await?
     {
         crate::auth::revoke_sessions(&data.db, claims.sub).await?;
     }
