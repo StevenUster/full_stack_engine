@@ -407,13 +407,13 @@ path, so you can also replace a single generated route (e.g. a richer GET
 list) while keeping the generated writes.
 
 ```rust
-use crate::{AppData, AppResult, AppRole, AuthUser, RenderTplExt, find, json,
+use crate::{AppData, AppResult, AppRole, AuthUser, RenderTplExt, RequestDb, find, json,
             actix_web::{get, web, HttpRequest}};
 
 #[get("/reports/monthly")]
 pub async fn monthly(data: web::Data<AppData>, req: HttpRequest, user: AuthUser<AppRole>) -> AppResult {
     user.require_permission("reports.read")?;          // always, first
-    let rows = find!(Order, &data.db, user_id == user.claims.sub).await?;
+    let rows = find!(Order, &req.db(), user_id == user.claims.sub).await?;
     Ok(req.render_tpl("reports/monthly", &json!({ "rows": rows.len() })).await)
 }
 ```
@@ -421,6 +421,9 @@ pub async fn monthly(data: web::Data<AppData>, req: HttpRequest, user: AuthUser<
 Rules:
 - Every handler that touches data takes `AuthUser<AppRole>` and calls
   `require_permission`; scope by `user.claims.sub` where rows are owned.
+- **The database is `req.db()`** (`RequestDb`, in the prelude): the
+  request's own — the same pool as `data.db` without tenancy, the tenant's
+  with it (§13), where `data.db` is closed.
 - **Database access only through the ORM**: `find!`, `find_one!`,
   `find_page!`, `count!`, `insert!`, `update!`, `delete_rows!`, `X::fetch`,
   `X::find().filter(...)`. Never raw SQL, never `format!` into a query.
@@ -435,7 +438,7 @@ Rules:
 - A read-then-write that must be atomic: `fse_orm::begin_immediate(&db)`
   (takes the write lock up front — a plain `begin()` can fail with
   `SQLITE_BUSY` at its first write, which no busy timeout retries).
-- **Deleting a model's row: `delete_as::<X>(&data.db, &current, id)`**, with
+- **Deleting a model's row: `delete_as::<X>(&req.db(), &current, id)`**, with
   `current = CurrentUser::from_claims(&user.claims)`. It runs what the
   generated delete route runs — `{base}.read`/`.write`, scope/owner/parent,
   `can_delete`, `before_delete`, `after_delete`, the `RowDeleted` event — so
@@ -788,3 +791,50 @@ let app = TestApp::with_tables(
 
 `starter/modules/contacts` is a complete example (model, CSV export route,
 import command, config, page, dashboard slot, public file, own tests).
+
+---
+
+## 13. Tenancy — one database per customer (`.tenancy(...)`)
+
+For an app sold to many companies ("Mandanten"): every tenant gets its own
+SQLite database on its own subdomain, one account reaches every tenant it
+belongs to. Full design and operations: `docs/tenancy.md` in the framework.
+
+```rust
+FrameworkApp::new()
+    .tenancy(Tenancy::subdomain::<AppRole>())   // replaces .module(auth_module::module::<AppRole>())
+    .models::<AppRole>()
+    .migrator(sqlx::migrate!())
+```
+
+- `DOMAIN` is the **portal** (accounts: register, login, settings; the
+  tenant list, `/tenants/new` signup, invitations). `<slug>.DOMAIN` is a
+  **tenant**: your models, services and modules on that tenant's database.
+  Nothing app-specific runs on the portal.
+- **Use `req.db()` (prelude `RequestDb`), never `data.db`**: with tenancy
+  `data.db` is a closed, empty database and every query on it fails.
+  `req.base_url()` is the tenant's own URL (for mail links). Hooks get the
+  right `db` already.
+- The tenant's `users` table holds one profile per member (role, FK target);
+  members are invited from `/users` and accept in the portal. Sign-in, logout
+  and account pages are the framework's — don't write login routes.
+- After changing someone's role in your own code, issue the session with
+  `auth::session_cookie_in(&req, user_id, &role).await?` (not
+  `session_cookie`, whose token isn't bound to the tenant).
+- Not available with tenancy yet (boot refuses): `on_startup` hooks,
+  `page_context("settings")`. `/uploads` isn't served on tenant hosts.
+  Cron jobs iterate `full_stack_engine::tenancy::tenants().await?`;
+  commands use `ctx.tenant_db("slug")`.
+- Config: `PLATFORM_DATABASE_URL` (default `sqlite:./data/platform.db`),
+  `TENANTS_DIR` (default `./data/tenants`); `DATABASE_URL` stays the schema
+  database for `fse migrate`. Development: `DOMAIN=app.localhost:8080`,
+  tenants at `http://acme.app.localhost:8080`.
+- Tests:
+
+```rust
+let app = TestApp::new(my_app::app()).await;
+let acme = app.tenant("acme").await;
+let anna = app.member(&acme, "anna@acme.test", AppRole::Clerk).await;
+let res = app.get("/admin/notes").on(&acme).as_user(&anna).send().await;
+let globex = app.tenant("globex").await;   // assert it sees none of acme's rows
+```

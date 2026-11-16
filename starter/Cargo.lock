@@ -1245,14 +1245,14 @@ dependencies = [
 
 [[package]]
 name = "fse-theme-default"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "include_dir",
 ]
 
 [[package]]
 name = "full_stack_engine"
-version = "14.0.0"
+version = "14.1.0"
 dependencies = [
  "actix-cors",
  "actix-files",
