@@ -8,6 +8,9 @@ use std::{env, fs, path::PathBuf};
 
 fn main() {
     println!("cargo:rerun-if-changed=tests");
+    // `sqlx::migrate!` embeds these, but on stable Rust it doesn't watch the
+    // folder: without this a changed platform migration wouldn't rebuild.
+    println!("cargo:rerun-if-changed=platform_migrations");
 
     let manifest: PathBuf = env::var("CARGO_MANIFEST_DIR").unwrap().into();
     let out_dir: PathBuf = env::var("OUT_DIR").unwrap().into();

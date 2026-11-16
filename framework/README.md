@@ -114,6 +114,18 @@ their record pages. Nothing in the app's Rust changes:
 `.modules(full_stack_engine::modules!())` reads `fse.toml`. See
 [modules](https://github.com/StevenUster/full_stack_engine/blob/main/docs/modules.md).
 
+## Tenancy
+
+For an app sold to many companies: `.tenancy(Tenancy::subdomain::<AppRole>())`
+gives every tenant its own SQLite database on its own subdomain
+(`acme.example.com`), a portal on the root domain for accounts, self-service
+signup and invitations, and one login that reaches every tenant an account
+belongs to. Sessions are bound to their tenant, a revocation in the portal
+ends every tenant session, and code that still reaches for the single
+database fails instead of touching another tenant's data. Opt-in — apps
+without it are unchanged. See
+[tenancy](https://github.com/StevenUster/full_stack_engine/blob/main/docs/tenancy.md).
+
 ## Batteries
 
 Auth module (login, registration, email verification, password reset,

@@ -74,12 +74,42 @@ pub struct CommandCtx {
     pub data: web::Data<crate::AppData>,
     pub args: Vec<String>,
     pub(crate) configs: Vec<ParsedConfig>,
+    /// The tenants, in an app with tenancy.
+    pub(crate) tenancy: Option<Arc<crate::tenancy::registry::TenantRegistry>>,
 }
 
 impl CommandCtx {
+    /// The app's database. In an app with tenancy this is a closed, empty
+    /// database (every tenant has its own): use [`CommandCtx::tenant_db`].
     #[must_use]
     pub fn db(&self) -> &SqlitePool {
         &self.data.db
+    }
+
+    /// The database of tenant `slug`, in an app with tenancy — for a command
+    /// like `./app import acme orders.csv`.
+    ///
+    /// # Errors
+    ///
+    /// When the app has no tenancy or `slug` is no active tenant.
+    pub async fn tenant_db(&self, slug: &str) -> crate::error::AppResult<SqlitePool> {
+        let registry = self
+            .tenancy
+            .as_ref()
+            .ok_or_else(|| crate::error::AppError::BadRequest("this app has no tenancy".into()))?;
+        registry
+            .get(slug)
+            .await?
+            .map(|tenant| tenant.db.clone())
+            .ok_or_else(|| crate::error::AppError::NotFound(format!("no tenant `{slug}`")))
+    }
+
+    /// Where the framework's own settings live: the platform database with
+    /// tenancy, the app's otherwise.
+    pub(crate) fn platform_db(&self) -> &SqlitePool {
+        self.tenancy
+            .as_ref()
+            .map_or(&self.data.db, |registry| &registry.platform)
     }
 
     /// A module's configuration (see [`ModuleDef::config`]) — what a

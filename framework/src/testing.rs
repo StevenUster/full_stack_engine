@@ -202,16 +202,36 @@ pub struct TestApp {
     stack: crate::AppStack,
     commands: Vec<crate::modules::Command>,
     /// The test database, for seeding rows and checking what a request
-    /// wrote.
+    /// wrote. With tenancy: the platform database (accounts, tenants,
+    /// members) — each tenant's own is [`TestTenant::db`].
     pub db: sqlx::SqlitePool,
+    tenancy: Option<std::sync::Arc<crate::tenancy::registry::TenantRegistry>>,
 }
 
-/// A signed-in user of a [`TestApp`].
+/// A signed-in user of a [`TestApp`]. With tenancy, `id` is the member's
+/// profile in the tenant ([`TestApp::member`]) or the portal account
+/// ([`TestApp::account`]), and `account` the portal account.
 #[derive(Clone)]
 pub struct TestUser {
     pub id: i64,
     pub email: String,
+    pub account: Option<i64>,
     cookie: actix_web::cookie::Cookie<'static>,
+}
+
+/// A tenant of a [`TestApp`] with tenancy ([`TestApp::tenant`]). Send a
+/// request to it with [`TestCall::on`].
+#[derive(Clone)]
+pub struct TestTenant {
+    pub id: i64,
+    pub slug: String,
+    /// The tenant's own database.
+    pub db: sqlx::SqlitePool,
+}
+
+/// The session cookie's name in a test app (which runs as `ENV=prod`).
+fn test_cookie_name(tenancy: bool) -> &'static str {
+    if tenancy { "__Host-token" } else { "token" }
 }
 
 /// The password every [`TestApp::user`] gets, for tests that log in through
@@ -286,6 +306,9 @@ impl TestApp {
         tables: &[fse_schema::TableDef],
     ) -> Result<Self, String> {
         crate::models::check()?;
+        if app.tenancy.is_some() {
+            return Self::build_with_tenancy(app, tables).await;
+        }
         // One connection: every `sqlite::memory:` connection is its own
         // database.
         let db = sqlx::sqlite::SqlitePoolOptions::new()
@@ -317,12 +340,231 @@ impl TestApp {
         app.run_startup_hooks(&db).await;
         let commands = app.all_commands();
         let cfg = std::sync::Arc::new(config(TEST_SECRET));
-        let stack = app.into_stack(cfg, db.clone(), crate::TemplateMode::Strict)?;
+        let stack = app.into_stack(cfg, db.clone(), crate::TemplateMode::Strict, None)?;
         Ok(Self {
             stack,
             commands,
             db,
+            tenancy: None,
         })
+    }
+
+    /// The app with tenancy: an in-memory platform database, and an
+    /// in-memory database per tenant, created with the app's migrations (or
+    /// the snapshots' tables).
+    async fn build_with_tenancy(
+        mut app: crate::FrameworkApp,
+        tables: &[fse_schema::TableDef],
+    ) -> Result<Self, String> {
+        use crate::tenancy::registry::{Schema, Storage, TenantRegistry};
+        // Ids no other TestApp of the process hands out: the session cache
+        // is process-wide and keyed by (tenant id, user id) and (0, account
+        // id), so two tests whose "tenant 1" or "account 1" ran at once would
+        // read each other's revocations.
+        static NEXT_BASE: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(1);
+        let platform = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .min_connections(1)
+            .idle_timeout(None)
+            .max_lifetime(None)
+            .connect_with(
+                "sqlite::memory:"
+                    .parse::<sqlx::sqlite::SqliteConnectOptions>()
+                    .map_err(|e| e.to_string())?
+                    .foreign_keys(true),
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        crate::tenancy::platform::prepare(&platform).await?;
+        let base = 1_000_000_000
+            + NEXT_BASE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) * 1_000_000;
+        for table in ["users", "tenants"] {
+            sqlx::query("INSERT INTO sqlite_sequence (name, seq) VALUES (?, ?)")
+                .bind(table)
+                .bind(base)
+                .execute(&platform)
+                .await
+                .map_err(|e| format!("seeding id ranges: {e}"))?;
+        }
+
+        let schema = if let Some(migrator) = app.migrator.take() {
+            Some(Schema::Migrator(std::sync::Arc::new(migrator)))
+        } else if tables.is_empty() {
+            None
+        } else {
+            let tables = std::sync::Arc::new(tables.to_vec());
+            let hook: crate::tenancy::registry::SchemaHook = std::sync::Arc::new(move |pool| {
+                let tables = tables.clone();
+                Box::pin(async move {
+                    for table in tables.iter() {
+                        sqlx::query(&fse_schema::sql::create_table_sql(table))
+                            .execute(&pool)
+                            .await
+                            .map_err(|e| format!("table {}: {e}", table.name))?;
+                    }
+                    Ok(())
+                })
+            });
+            Some(Schema::Hook(hook))
+        };
+        let cfg = std::sync::Arc::new(config(TEST_SECRET));
+        let registry = std::sync::Arc::new(TenantRegistry::new(
+            platform.clone(),
+            Storage::Memory(std::sync::Mutex::new(std::collections::HashMap::new())),
+            schema,
+            &cfg.protocol,
+            &cfg.domain,
+        ));
+        let commands = app.all_commands();
+        let runtime = crate::tenancy::TenancyRuntime {
+            registry: registry.clone(),
+            signups_per_day: 1_000,
+        };
+        let stack = app.into_stack(
+            cfg,
+            crate::closed_pool(),
+            crate::TemplateMode::Strict,
+            Some(runtime),
+        )?;
+        Ok(Self {
+            stack,
+            commands,
+            db: platform,
+            tenancy: Some(registry),
+        })
+    }
+
+    fn registry(&self) -> &std::sync::Arc<crate::tenancy::registry::TenantRegistry> {
+        self.tenancy
+            .as_ref()
+            .expect("this needs an app with tenancy (`FrameworkApp::tenancy`)")
+    }
+
+    /// An active tenant `slug` with its own database and no members yet
+    /// (add some with [`TestApp::member`]).
+    ///
+    /// # Panics
+    ///
+    /// Without tenancy, or when the tenant's database can't be created.
+    pub async fn tenant(&self, slug: &str) -> TestTenant {
+        let tenant = self
+            .registry()
+            .create_bare(slug, slug)
+            .await
+            .unwrap_or_else(|e| panic!("TestApp::tenant({slug}): {e}"));
+        TestTenant {
+            id: tenant.id,
+            slug: tenant.slug.clone(),
+            db: tenant.db.clone(),
+        }
+    }
+
+    /// A portal account (`DefaultRole::User`), verified, with
+    /// [`TEST_PASSWORD`], signed in to the portal.
+    ///
+    /// # Panics
+    ///
+    /// Without tenancy.
+    pub async fn account(&self, email: &str) -> TestUser {
+        self.portal_user(email, crate::structs::DefaultRole::User)
+            .await
+    }
+
+    /// The platform operator (`DefaultRole::Admin`), signed in to the portal.
+    ///
+    /// # Panics
+    ///
+    /// Without tenancy.
+    pub async fn operator(&self, email: &str) -> TestUser {
+        self.portal_user(email, crate::structs::DefaultRole::Admin)
+            .await
+    }
+
+    async fn portal_user(&self, email: &str, role: crate::structs::DefaultRole) -> TestUser {
+        let id = self
+            .account_id(email, crate::structs::Role::as_str(&role))
+            .await;
+        let jwt = crate::auth::create_session_jwt(id, &role, TEST_SECRET).expect("signing");
+        TestUser {
+            id,
+            email: email.to_string(),
+            account: Some(id),
+            cookie: actix_web::cookie::Cookie::new(test_cookie_name(true), jwt),
+        }
+    }
+
+    /// Creates (or updates) a portal account, returning its id.
+    async fn account_id(&self, email: &str, role: &str) -> i64 {
+        let hash = crate::auth::hash_password_async(TEST_PASSWORD)
+            .await
+            .expect("argon2 hashing");
+        let id: i64 = sqlx::query_scalar(
+            "INSERT INTO users (email, password, role, is_verified, sessions_valid_after) \
+             VALUES (?, ?, ?, 1, 0) \
+             ON CONFLICT(email) DO UPDATE SET role = excluded.role, sessions_valid_after = 0 \
+             RETURNING id",
+        )
+        .bind(email)
+        .bind(&hash)
+        .bind(role)
+        .fetch_one(&self.registry().platform)
+        .await
+        .expect("creating a portal account");
+        crate::auth::invalidate_session_cache(id);
+        id
+    }
+
+    /// A member of `tenant` with `role`: a portal account for `email`, its
+    /// profile in the tenant's `users` table and the membership — signed in
+    /// to the tenant. Call it again after a request changed the member's
+    /// role, to sign in with the new one.
+    ///
+    /// # Panics
+    ///
+    /// Without tenancy, or when the tenant's `users` table lacks the auth
+    /// columns.
+    pub async fn member<R: crate::structs::Role>(
+        &self,
+        tenant: &TestTenant,
+        email: &str,
+        role: R,
+    ) -> TestUser {
+        let platform = &self.registry().platform;
+        let account = self.account_id(email, "user").await;
+        let existing = crate::tenancy::platform::member_profile(platform, tenant.id, account)
+            .await
+            .expect("reading the membership");
+        let profile = if let Some(profile) = existing {
+            sqlx::query("UPDATE users SET role = ?, sessions_valid_after = 0 WHERE id = ?")
+                .bind(role.as_str())
+                .bind(profile)
+                .execute(&tenant.db)
+                .await
+                .expect("updating the member's profile");
+            profile
+        } else {
+            let row = crate::tenancy::platform::account(platform, account)
+                .await
+                .expect("reading the account")
+                .expect("the account exists");
+            let profile = crate::tenancy::registry::insert_profile(&tenant.db, &row, role.as_str())
+                .await
+                .expect("TestApp::member needs the auth columns in the tenant's users table");
+            crate::tenancy::platform::add_member(platform, tenant.id, account, profile)
+                .await
+                .expect("adding the member");
+            profile
+        };
+        crate::auth::invalidate_session_cache(profile);
+        let jwt =
+            crate::auth::create_tenant_session_jwt(profile, &role, tenant.id, account, TEST_SECRET)
+                .expect("signing");
+        TestUser {
+            id: profile,
+            email: email.to_string(),
+            account: Some(account),
+            cookie: actix_web::cookie::Cookie::new(test_cookie_name(true), jwt),
+        }
     }
 
     /// Runs a command of the app or one of its modules (`./app <name>
@@ -357,6 +599,11 @@ impl TestApp {
         // databases that both had a "user 2" would read each other's
         // revocations.
         static NEXT_ID: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(1_000_000);
+        assert!(
+            self.tenancy.is_none(),
+            "TestApp::user: with tenancy every user belongs to a tenant — use \
+             `app.member(&tenant, email, role)` (or `app.account(email)` for the portal)"
+        );
         let fresh_id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let hash = crate::auth::hash_password_async(TEST_PASSWORD)
             .await
@@ -377,10 +624,11 @@ impl TestApp {
         // A fresh session even if a role change revoked earlier ones.
         crate::auth::invalidate_session_cache(id);
         let jwt = crate::auth::create_session_jwt(id, &role, TEST_SECRET).expect("signing");
-        let cookie = actix_web::cookie::Cookie::new("token", jwt);
+        let cookie = actix_web::cookie::Cookie::new(test_cookie_name(false), jwt);
         TestUser {
             id,
             email: email.to_string(),
+            account: None,
             cookie,
         }
     }
@@ -455,6 +703,16 @@ impl TestCall<'_> {
     #[must_use]
     pub fn from_ip(mut self, addr: std::net::SocketAddr) -> Self {
         self.peer = Some(addr);
+        self
+    }
+
+    /// Send it to `tenant`'s host (`<slug>.localhost`) instead of the
+    /// portal's (`localhost`), in an app with tenancy.
+    #[must_use]
+    pub fn on(mut self, tenant: &TestTenant) -> Self {
+        self.req = self
+            .req
+            .insert_header(("host", format!("{}.localhost", tenant.slug)));
         self
     }
 

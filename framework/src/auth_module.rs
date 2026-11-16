@@ -87,6 +87,7 @@ use crate::error::{AppError, AppResult, ErrorContext as _};
 use crate::modules::ModuleDef;
 use crate::rate_limiter::{AccountLimit, custom_rate_limiter};
 use crate::structs::{Role, User};
+use crate::tenancy::RequestDb as _;
 use crate::{AppData, RenderTplExt};
 
 /// Role name assigned to self-registered accounts.
@@ -208,7 +209,7 @@ pub async fn bootstrap_admin<R: Role>(
     Ok(())
 }
 
-fn mount<R: Role>(cfg: &mut web::ServiceConfig) {
+pub(crate) fn mount<R: Role>(cfg: &mut web::ServiceConfig) {
     cfg.route("/login", web::get().to(login_form));
     cfg.service(
         web::resource("/login")
@@ -335,7 +336,7 @@ async fn login_submit<R: Role>(
         return Ok(refusal);
     }
 
-    let user = fetch_by_email(&data.db, &email).await?;
+    let user = fetch_by_email(&req.db(), &email).await?;
 
     let dummy_hash = DUMMY_HASH
         .get_or_try_init(|| hash_password_async("dummy_password_for_timing_safety"))
@@ -379,7 +380,7 @@ async fn login_submit<R: Role>(
 
     Ok(HttpResponse::SeeOther()
         .append_header((LOCATION, "/"))
-        .cookie(crate::auth::token_cookie(&data, jwt))
+        .cookie(crate::auth::token_cookie_for(&req, &data, jwt))
         .finish())
 }
 
@@ -395,14 +396,20 @@ async fn login_submit<R: Role>(
 /// owner out of the sessions they started since.
 async fn logout<R: Role>(data: web::Data<AppData>, req: HttpRequest) -> AppResult {
     if let Ok(claims) = crate::auth::read_jwt::<R>(&req)
-        && crate::auth::session_is_current(&data.db, 0, claims.sub, claims.iat).await?
+        && crate::auth::session_is_current(
+            &req.db(),
+            crate::auth::site_key(&req),
+            claims.sub,
+            claims.iat,
+        )
+        .await?
     {
-        crate::auth::revoke_sessions(&data.db, claims.sub).await?;
+        crate::auth::revoke_sessions(&req.db(), claims.sub).await?;
     }
 
     Ok(HttpResponse::SeeOther()
         .append_header((LOCATION, "/login"))
-        .cookie(crate::auth::logout_cookie(&data))
+        .cookie(crate::auth::logout_cookie_for(&req, &data))
         .finish())
 }
 
@@ -537,7 +544,7 @@ async fn register_submit(
     .bind(is_verified)
     .bind(&verification_hash)
     .bind(expires_at)
-    .execute(&data.db)
+    .execute(&req.db())
     .await;
 
     match insert_result {
@@ -591,6 +598,24 @@ async fn send_token_email(
     extra: &serde_json::Value,
 ) -> Result<(), AppError> {
     let t = data.locale(&data.request_lang(req));
+    let subject = t[locale_section]["subject"]
+        .as_str()
+        .unwrap_or("Notification")
+        .to_string();
+    send_template_mail(data, req, to, template, &subject, extra).await
+}
+
+/// Renders the email template `template` in the request's language (`t`,
+/// `base_url`, plus `extra`) and sends it with `subject` in the background.
+pub(crate) async fn send_template_mail(
+    data: &web::Data<AppData>,
+    req: &HttpRequest,
+    to: &str,
+    template: &str,
+    subject: &str,
+    extra: &serde_json::Value,
+) -> Result<(), AppError> {
+    let t = data.locale(&data.request_lang(req));
     let mut ctx = json!({
         "t": t,
         "base_url": format!("{}://{}", data.protocol, data.domain),
@@ -609,10 +634,7 @@ async fn send_token_email(
         .await
         .context(format!("rendering the {template} email"))?;
 
-    let subject = t[locale_section]["subject"]
-        .as_str()
-        .unwrap_or("Notification")
-        .to_string();
+    let subject = subject.to_string();
     let to = to.to_string();
     let cfg = data.config.clone();
     // Sending is detached so a slow SMTP server doesn't hold the response, but
@@ -631,7 +653,6 @@ async fn send_token_email(
 }
 
 async fn verify_email(
-    data: web::Data<AppData>,
     req: HttpRequest,
     query: web::Query<std::collections::HashMap<String, String>>,
 ) -> AppResult {
@@ -648,7 +669,7 @@ async fn verify_email(
     )
     .bind(hash_token(token))
     .bind(now())
-    .execute(&data.db)
+    .execute(&req.db())
     .await?
     .rows_affected();
 
@@ -688,11 +709,11 @@ async fn forgot_password_submit(
     }
 
     // Unknown addresses get the exact same response — no enumeration.
-    let Some(user) = fetch_by_email(&data.db, &email).await? else {
+    let Some(user) = fetch_by_email(&req.db(), &email).await? else {
         return Ok(req.render_tpl("forgot-password", &success_ctx).await);
     };
 
-    let token = issue_reset_token(&data.db, user.id).await?;
+    let token = issue_reset_token(&req.db(), user.id).await?;
 
     let reset_url = format!(
         "{}://{}/reset-password?token={token}",
@@ -741,11 +762,7 @@ struct ResetPasswordForm {
     repeat_password: String,
 }
 
-async fn reset_password_submit(
-    data: web::Data<AppData>,
-    req: HttpRequest,
-    form: web::Form<ResetPasswordForm>,
-) -> AppResult {
+async fn reset_password_submit(req: HttpRequest, form: web::Form<ResetPasswordForm>) -> AppResult {
     if form.token.is_empty() {
         return Ok(req
             .render_tpl(
@@ -788,7 +805,7 @@ async fn reset_password_submit(
     .bind(chrono::Utc::now().timestamp())
     .bind(hash_token(&form.token))
     .bind(now())
-    .fetch_optional(&data.db)
+    .fetch_optional(&req.db())
     .await?;
 
     if let Some(id) = reset_user_id {
@@ -828,10 +845,20 @@ pub async fn settings_context(
     user_id: i64,
     overrides: serde_json::Value,
 ) -> Result<serde_json::Value, AppError> {
+    settings_context_in(&data.db, user_id, overrides).await
+}
+
+/// [`settings_context`] on the request's own database (the portal's, with
+/// tenancy) — what the module's handlers use.
+async fn settings_context_in(
+    db: &sqlx::SqlitePool,
+    user_id: i64,
+    overrides: serde_json::Value,
+) -> Result<serde_json::Value, AppError> {
     let (email, first_name, last_name): (String, Option<String>, Option<String>) =
         sqlx::query_as("SELECT email, first_name, last_name FROM users WHERE id = ?")
             .bind(user_id)
-            .fetch_optional(&data.db)
+            .fetch_optional(db)
             .await?
             .ok_or_else(|| AppError::NotFound("User not found".to_string()))?;
 
@@ -848,12 +875,8 @@ pub async fn settings_context(
     Ok(ctx)
 }
 
-async fn settings_page<R: Role>(
-    data: web::Data<AppData>,
-    req: HttpRequest,
-    user: AuthUser<R>,
-) -> AppResult {
-    let ctx = settings_context(&data, user.claims.sub, json!({})).await?;
+async fn settings_page<R: Role>(req: HttpRequest, user: AuthUser<R>) -> AppResult {
+    let ctx = settings_context_in(&req.db(), user.claims.sub, json!({})).await?;
     Ok(req.render_tpl("settings", &ctx).await)
 }
 
@@ -872,7 +895,7 @@ async fn change_email_submit<R: Role>(
     let user_id = user.claims.sub;
 
     let render_settings = |error_or_success: serde_json::Value| async {
-        let ctx = settings_context(&data, user_id, error_or_success).await?;
+        let ctx = settings_context_in(&req.db(), user_id, error_or_success).await?;
         Ok::<HttpResponse, AppError>(req.render_tpl("settings", &ctx).await)
     };
 
@@ -884,7 +907,7 @@ async fn change_email_submit<R: Role>(
 
     let current: Option<(String,)> = sqlx::query_as("SELECT email FROM users WHERE id = ?")
         .bind(user_id)
-        .fetch_optional(&data.db)
+        .fetch_optional(&req.db())
         .await?;
     let current_email = current
         .ok_or_else(|| AppError::NotFound("User not found".to_string()))?
@@ -895,7 +918,7 @@ async fn change_email_submit<R: Role>(
 
     // An attacker could use this to learn that an email exists, but silently
     // hijacking the flow is worse; kept from the starter as-is.
-    if fetch_by_email(&data.db, &new_email).await?.is_some() {
+    if fetch_by_email(&req.db(), &new_email).await?.is_some() {
         return render_settings(json!({"email_error": "email_in_use"})).await;
     }
 
@@ -906,7 +929,7 @@ async fn change_email_submit<R: Role>(
         )
         .bind(&new_email)
         .bind(user_id)
-        .execute(&data.db)
+        .execute(&req.db())
         .await?;
         return render_settings(json!({"email_success": "email_updated"})).await;
     }
@@ -920,7 +943,7 @@ async fn change_email_submit<R: Role>(
     .bind(&token_hash)
     .bind(token_expiry())
     .bind(user_id)
-    .execute(&data.db)
+    .execute(&req.db())
     .await?;
 
     let verify_url = format!(
@@ -945,7 +968,6 @@ async fn change_email_submit<R: Role>(
 }
 
 async fn verify_email_change(
-    data: web::Data<AppData>,
     req: HttpRequest,
     query: web::Query<std::collections::HashMap<String, String>>,
 ) -> AppResult {
@@ -961,7 +983,7 @@ async fn verify_email_change(
     )
     .bind(hash_token(token))
     .bind(now())
-    .fetch_optional(&data.db)
+    .fetch_optional(&req.db())
     .await?;
 
     let Some((user_id, pending_email)) = row else {
@@ -985,7 +1007,7 @@ async fn verify_email_change(
     .bind(&new_email)
     .bind(chrono::Utc::now().timestamp())
     .bind(user_id)
-    .execute(&data.db)
+    .execute(&req.db())
     .await?;
     crate::auth::invalidate_session_cache(user_id);
 
@@ -1000,11 +1022,11 @@ async fn settings_password_reset<R: Role>(
     let user_id = user.claims.sub;
     let email: (String,) = sqlx::query_as("SELECT email FROM users WHERE id = ?")
         .bind(user_id)
-        .fetch_optional(&data.db)
+        .fetch_optional(&req.db())
         .await?
         .ok_or_else(|| AppError::NotFound("User not found".to_string()))?;
 
-    let token = issue_reset_token(&data.db, user_id).await?;
+    let token = issue_reset_token(&req.db(), user_id).await?;
 
     let reset_url = format!(
         "{}://{}/reset-password?token={token}",
@@ -1021,21 +1043,38 @@ async fn settings_password_reset<R: Role>(
     .await
     .is_err()
     {
-        let ctx = settings_context(&data, user_id, json!({"error": "send_email_failed"})).await?;
+        let ctx =
+            settings_context_in(&req.db(), user_id, json!({"error": "send_email_failed"})).await?;
         return Ok(req.render_tpl("settings", &ctx).await);
     }
 
-    let ctx = settings_context(&data, user_id, json!({"success": "password_reset_sent"})).await?;
+    let ctx = settings_context_in(
+        &req.db(),
+        user_id,
+        json!({"success": "password_reset_sent"}),
+    )
+    .await?;
     Ok(req.render_tpl("settings", &ctx).await)
 }
 
 /// Permanently deletes the caller's own account. Apps with per-user assets
 /// (uploaded files, ...) should override this route and clean those up
 /// before deleting.
-async fn delete_account<R: Role>(data: web::Data<AppData>, user: AuthUser<R>) -> AppResult {
+///
+/// With tenancy (on the portal) the account of a tenant's only admin can't be
+/// deleted: the tenant would be left without anyone to administer it.
+async fn delete_account<R: Role>(req: HttpRequest, user: AuthUser<R>) -> AppResult {
+    if let Some(error) = crate::tenancy::portal::deletion_refusal(&req, user.claims.sub).await? {
+        // The sentence itself: the settings page looks errors up in
+        // `t.errors`, which has no tenancy texts.
+        let message = crate::tenancy::text(&req, "errors", error);
+        let ctx =
+            settings_context_in(&req.db(), user.claims.sub, json!({ "error": message })).await?;
+        return Ok(req.render_tpl("settings", &ctx).await);
+    }
     sqlx::query("DELETE FROM users WHERE id = ?")
         .bind(user.claims.sub)
-        .execute(&data.db)
+        .execute(&req.db())
         .await?;
     // A deleted user's outstanding tokens must stop working now, not when the
     // cached "no such user" lookup expires.
@@ -1063,19 +1102,30 @@ fn role_options<R: Role>() -> Vec<serde_json::Value> {
 }
 
 #[derive(Deserialize, Default)]
-struct UserSearchParams {
+pub(crate) struct UserSearchParams {
     search: Option<String>,
     filter_role: Option<String>,
     page: Option<i64>,
 }
 
 async fn users_list<R: Role>(
-    data: web::Data<AppData>,
     req: HttpRequest,
     user: AuthUser<R>,
     query: web::Query<UserSearchParams>,
 ) -> AppResult {
+    render_users(&req, &user, &query, json!({})).await
+}
+
+/// The `users` page on the request's database, `extra` merged into its
+/// context (a tenant adds its invitations).
+pub(crate) async fn render_users<R: Role>(
+    req: &HttpRequest,
+    user: &AuthUser<R>,
+    query: &UserSearchParams,
+    extra: serde_json::Value,
+) -> AppResult {
     user.require_permission("users.read")?;
+    let db = req.db();
 
     let page = query.page.unwrap_or(1).max(1);
     let search = query.search.as_deref().unwrap_or("").trim().to_string();
@@ -1094,7 +1144,7 @@ async fn users_list<R: Role>(
     .bind(&pattern)
     .bind(&filter_role)
     .bind(&filter_role)
-    .fetch_one(&data.db)
+    .fetch_one(&db)
     .await?;
 
     let rows: Vec<(i64, String, String, chrono::NaiveDateTime)> = sqlx::query_as(
@@ -1107,7 +1157,7 @@ async fn users_list<R: Role>(
     .bind(&filter_role)
     .bind(USERS_PER_PAGE)
     .bind((page - 1).saturating_mul(USERS_PER_PAGE))
-    .fetch_all(&data.db)
+    .fetch_all(&db)
     .await?;
 
     let rows: Vec<serde_json::Value> = rows
@@ -1125,25 +1175,23 @@ async fn users_list<R: Role>(
         .collect();
 
     let total_pages = ((total + USERS_PER_PAGE - 1) / USERS_PER_PAGE).max(1);
-    Ok(req
-        .render_tpl(
-            "users",
-            &json!({
-                "rows": rows,
-                "search": search,
-                "filter_role": filter_role,
-                "roles": role_options::<R>(),
-                "page": page,
-                "total_pages": total_pages,
-                "total_count": total,
-                "per_page": USERS_PER_PAGE,
-            }),
-        )
-        .await)
+    let mut ctx = json!({
+        "rows": rows,
+        "search": search,
+        "filter_role": filter_role,
+        "roles": role_options::<R>(),
+        "page": page,
+        "total_pages": total_pages,
+        "total_count": total,
+        "per_page": USERS_PER_PAGE,
+    });
+    if let (Some(obj), Some(extra)) = (ctx.as_object_mut(), extra.as_object()) {
+        obj.extend(extra.clone());
+    }
+    Ok(req.render_tpl("users", &ctx).await)
 }
 
-async fn user_detail<R: Role>(
-    data: web::Data<AppData>,
+pub(crate) async fn user_detail<R: Role>(
     req: HttpRequest,
     user: AuthUser<R>,
     path: web::Path<i64>,
@@ -1153,7 +1201,7 @@ async fn user_detail<R: Role>(
     let (id, email, role): (i64, String, String) =
         sqlx::query_as("SELECT id, email, role FROM users WHERE id = ?")
             .bind(*path)
-            .fetch_optional(&data.db)
+            .fetch_optional(&req.db())
             .await?
             .ok_or_else(|| AppError::NotFound("User not found".to_string()))?;
 
@@ -1172,17 +1220,20 @@ async fn user_detail<R: Role>(
 
 /// Loads the target user's role, for the escalation guards. A stored name no
 /// role has is the no-access role, as everywhere else it is read.
-async fn target_role<R: Role>(data: &AppData, user_id: i64) -> Result<R, AppError> {
+pub(crate) async fn target_role<R: Role>(
+    db: &sqlx::SqlitePool,
+    user_id: i64,
+) -> Result<R, AppError> {
     let (role,): (String,) = sqlx::query_as("SELECT role FROM users WHERE id = ?")
         .bind(user_id)
-        .fetch_optional(&data.db)
+        .fetch_optional(db)
         .await?
         .ok_or_else(|| AppError::NotFound("User not found".to_string()))?;
     Ok(R::from_role_str(&role))
 }
 
 #[derive(Deserialize)]
-struct UserUpdateForm {
+pub(crate) struct UserUpdateForm {
     role: String,
 }
 
@@ -1194,8 +1245,8 @@ struct UserUpdateForm {
 /// current role carries a permission it lacks. Without that, a `users.write`
 /// holder could hand itself — or an accomplice — any role short of admin,
 /// `admin_settings.write` included.
-async fn user_update<R: Role>(
-    data: web::Data<AppData>,
+pub(crate) async fn user_update<R: Role>(
+    req: HttpRequest,
     user: AuthUser<R>,
     path: web::Path<i64>,
     form: web::Form<UserUpdateForm>,
@@ -1214,7 +1265,10 @@ async fn user_update<R: Role>(
     if user_id == user.claims.sub {
         return Err(AppError::NoAuth);
     }
-    if !new_role.is_covered_by(actor) || !target_role::<R>(&data, user_id).await?.is_covered_by(actor)
+    if !new_role.is_covered_by(actor)
+        || !target_role::<R>(&req.db(), user_id)
+            .await?
+            .is_covered_by(actor)
     {
         return Err(AppError::NoAuth);
     }
@@ -1224,7 +1278,7 @@ async fn user_update<R: Role>(
         .bind(new_role.as_str())
         .bind(chrono::Utc::now().timestamp())
         .bind(user_id)
-        .execute(&data.db)
+        .execute(&req.db())
         .await?;
     crate::auth::invalidate_session_cache(user_id);
 
@@ -1234,7 +1288,7 @@ async fn user_update<R: Role>(
 }
 
 async fn user_delete<R: Role>(
-    data: web::Data<AppData>,
+    req: HttpRequest,
     user: AuthUser<R>,
     path: web::Path<i64>,
 ) -> AppResult {
@@ -1243,7 +1297,7 @@ async fn user_delete<R: Role>(
 
     // Same guard as `user_update`: only an account whose role carries nothing
     // the actor lacks can be removed by it.
-    if !target_role::<R>(&data, user_id)
+    if !target_role::<R>(&req.db(), user_id)
         .await?
         .is_covered_by(&user.claims.role)
     {
@@ -1252,7 +1306,7 @@ async fn user_delete<R: Role>(
 
     sqlx::query("DELETE FROM users WHERE id = ?")
         .bind(user_id)
-        .execute(&data.db)
+        .execute(&req.db())
         .await?;
     crate::auth::invalidate_session_cache(user_id);
     Ok(HttpResponse::Ok().finish())

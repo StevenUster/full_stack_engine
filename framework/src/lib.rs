@@ -40,6 +40,7 @@ pub mod rate_limiter;
 pub mod roles;
 pub mod settings;
 pub mod structs;
+pub mod tenancy;
 pub mod testing;
 pub mod text;
 pub mod themes;
@@ -505,6 +506,7 @@ pub struct FrameworkApp {
     /// [`FrameworkApp::models`]), for the boot check of module permissions.
     role_grants: Option<fn(&str) -> bool>,
     commands: Vec<modules::Command>,
+    tenancy: Option<tenancy::Tenancy>,
 }
 
 impl Default for FrameworkApp {
@@ -538,6 +540,7 @@ impl FrameworkApp {
             user_reader: None,
             role_grants: None,
             commands: Vec::new(),
+            tenancy: None,
         }
     }
 
@@ -751,6 +754,126 @@ impl FrameworkApp {
                 .any(|role| !role.is_admin() && role.has_permission(permission))
         });
         self
+    }
+
+    /// Makes the app multi-tenant: every tenant gets its own `SQLite`
+    /// database on its own subdomain (`<slug>.DOMAIN`), and a portal on
+    /// `DOMAIN` holds the accounts — registration, login, the list of the
+    /// account's tenants, signing up a new tenant, invitations. One login
+    /// reaches every tenant the account belongs to. See [`tenancy`] and
+    /// `docs/tenancy.md`.
+    ///
+    /// ```ignore
+    /// FrameworkApp::new()
+    ///     .tenancy(Tenancy::subdomain::<AppRole>())   // brings the auth flows
+    ///     .models::<AppRole>()
+    ///     .migrator(sqlx::migrate!())
+    /// ```
+    ///
+    /// Handlers then use `req.db()` ([`tenancy::RequestDb`]) instead of
+    /// `data.db`, which is a closed, empty database in such an app.
+    #[must_use]
+    pub fn tenancy(mut self, tenancy: tenancy::Tenancy) -> Self {
+        self.tenancy = Some(tenancy);
+        self
+    }
+
+    /// The shared tenancy state for the stack — `None` without tenancy.
+    fn tenancy_state(
+        &self,
+        runtime: Option<tenancy::TenancyRuntime>,
+        cfg: &config::Config,
+    ) -> Result<Option<web::Data<tenancy::TenancyState>>, String> {
+        match (self.tenancy.as_ref(), runtime) {
+            (None, None) => Ok(None),
+            (Some(def), Some(runtime)) => {
+                self.tenancy_problems()?;
+                Ok(Some(web::Data::new(tenancy::TenancyState::new(
+                    def.def, runtime, cfg,
+                ))))
+            }
+            _ => Err("tenancy was configured but not booted".to_string()),
+        }
+    }
+
+    /// What tenancy can't be combined with yet, every problem at once.
+    fn tenancy_problems(&self) -> Result<(), String> {
+        let mut problems = Vec::new();
+        if self.modules.iter().any(|m| m.name == "auth") {
+            problems.push(
+                "tenancy brings the auth flows itself: remove \
+                 `.module(auth_module::module::<AppRole>())`",
+            );
+        }
+        if self.model_routes.is_none() {
+            problems.push("tenancy needs the app's roles: call `.models::<AppRole>()`");
+        }
+        if self.startup_fn.is_some() || self.modules.iter().any(|m| m.on_startup.is_some()) {
+            problems.push(
+                "on_startup hooks don't run with tenancy yet: every tenant has its own \
+                 database, and there is no per-tenant hook",
+            );
+        }
+        let settings_context = !self.page_contexts.for_template("settings").is_empty()
+            || self
+                .modules
+                .iter()
+                .any(|m| !m.page_contexts.for_template("settings").is_empty());
+        if settings_context {
+            problems.push(
+                "page_context(\"settings\") can't be used with tenancy: /settings is the \
+                 portal's account page",
+            );
+        }
+        if problems.is_empty() {
+            Ok(())
+        } else {
+            Err(format!("Tenancy setup:\n  - {}", problems.join("\n  - ")))
+        }
+    }
+
+    /// Opens the platform database, creates the platform operator from
+    /// `ADMIN_EMAIL`, and opens and migrates every tenant's database.
+    async fn boot_tenancy(&mut self, cfg: &config::Config) -> tenancy::TenancyRuntime {
+        let fail = |err: String| -> ! {
+            error!("{err}");
+            panic!("{err}");
+        };
+        if let Err(problems) = self.tenancy_problems() {
+            fail(problems);
+        }
+        let tenancy_cfg = tenancy::TenancyConfig::from_env(cfg)
+            .unwrap_or_else(|err| fail(format!("Tenancy configuration:\n{err}")));
+        let platform = tenancy::platform::open(&tenancy_cfg.platform_database_url)
+            .await
+            .unwrap_or_else(|err| fail(err));
+        auth_module::bootstrap_admin::<structs::DefaultRole>(platform.clone())
+            .await
+            .unwrap_or_else(|err| fail(format!("Creating the platform operator failed: {err}")));
+        let migrator = match self.migrator.take() {
+            Some(migrator) => migrator,
+            None => sqlx::migrate::Migrator::new(std::path::Path::new(&cfg.migrations_dir))
+                .await
+                .unwrap_or_else(|err| fail(format!("Failed to load migrations: {err}"))),
+        };
+        let registry = std::sync::Arc::new(tenancy::registry::TenantRegistry::new(
+            platform,
+            tenancy::registry::Storage::Dir(tenancy_cfg.tenants_dir.clone()),
+            Some(tenancy::registry::Schema::Migrator(std::sync::Arc::new(
+                migrator,
+            ))),
+            &cfg.protocol,
+            &cfg.domain,
+        ));
+        registry
+            .migrate_all()
+            .await
+            .unwrap_or_else(|err| fail(format!("Reading the tenants failed: {err}")));
+        tenancy::registry::install_global(registry.clone());
+        tenancy::TenancyRuntime {
+            registry,
+            signups_per_day: tenancy_cfg.signups_per_day,
+        }
     }
 
     /// A command, run as `./app <name> [args...]` (`cargo run -- <name>`)
@@ -1032,13 +1155,23 @@ impl FrameworkApp {
             _ => cfg,
         };
 
-        let db_pool = init_db(&cfg, self.migrator.take()).await?;
-
-        self.run_startup_hooks(&db_pool).await;
+        // With tenancy there is no one database: the platform's and the
+        // tenants' are opened here, and `AppData::db` is the closed pool, so
+        // code that still reaches for it fails instead of touching the wrong
+        // data.
+        let (db_pool, tenancy) = if self.tenancy.is_some() {
+            let runtime = self.boot_tenancy(&cfg).await;
+            (closed_pool(), Some(runtime))
+        } else {
+            let db_pool = init_db(&cfg, self.migrator.take()).await?;
+            self.run_startup_hooks(&db_pool).await;
+            (db_pool, None)
+        };
+        let cron_pool = tenancy.as_ref().map(|_| db_pool.clone());
 
         if let Some(command) = command {
             let stack = self
-                .into_stack(cfg, db_pool, TemplateMode::Lenient)
+                .into_stack(cfg, db_pool, TemplateMode::Lenient, tenancy)
                 .unwrap_or_else(|err| panic!("{err}"));
             let ctx = stack.command_ctx(args[1..].to_vec());
             return (command.run)(ctx)
@@ -1052,13 +1185,13 @@ impl FrameworkApp {
         let database_url = cfg.database_url.clone();
 
         let stack = self
-            .into_stack(cfg, db_pool, TemplateMode::Lenient)
+            .into_stack(cfg, db_pool, TemplateMode::Lenient, tenancy)
             .unwrap_or_else(|err| panic!("{err}"));
 
         // Jobs skip their runs while maintenance mode is on (see
         // `maintenance`), reading the same switch the requests do.
         maintenance::gate_cron_jobs(stack.maintenance.clone());
-        start_cron_scheduler(cronjobs_fn, module_crons, &database_url).await;
+        start_cron_scheduler(cronjobs_fn, module_crons, &database_url, cron_pool).await;
         info!(
             "Theme: {}",
             stack
@@ -1176,12 +1309,17 @@ impl FrameworkApp {
     /// Everything a worker's [`App`] is built from — shared by
     /// [`FrameworkApp::run`] and [`testing::TestApp`], so tests run the exact
     /// production stack (middleware order, route order, error pages, CSP).
+    // One pass over everything the stack is assembled from, in order —
+    // splitting it would scatter what depends on what.
+    #[allow(clippy::too_many_lines)]
     pub(crate) fn into_stack(
         mut self,
         cfg: std::sync::Arc<config::Config>,
         db: SqlitePool,
         templates: TemplateMode,
+        tenancy: Option<tenancy::TenancyRuntime>,
     ) -> Result<AppStack, String> {
+        let tenancy = self.tenancy_state(tenancy, &cfg)?;
         let active_theme = cfg.theme.clone().or_else(|| self.active_theme.take());
         let theme_stack =
             themes::ThemeStack::resolve(std::mem::take(&mut self.themes), active_theme.as_deref())
@@ -1262,7 +1400,7 @@ impl FrameworkApp {
 
         let module_locale_dirs: Vec<&Dir> = self.modules.iter().filter_map(|m| m.locales).collect();
         let locales = i18n::resolve_locales(
-            i18n::build_locales(&module_locale_dirs, self.locales_dir),
+            i18n::build_locales_with(&module_locale_dirs, self.locales_dir, tenancy.is_some()),
             self.locale_selector.default_lang(),
         );
         let known_langs: Vec<String> = locales.keys().cloned().collect();
@@ -1284,10 +1422,15 @@ impl FrameworkApp {
             .collect();
         let rate_limit = rate_limiter::global_rate_limiter(&exempt, cfg.rate_limit);
 
+        // With tenancy the switch is the platform's: one for every tenant.
+        let maintenance_db = tenancy
+            .as_ref()
+            .map_or_else(|| db.clone(), |state| state.platform().clone());
         Ok(AppStack {
             tera,
-            maintenance: web::Data::new(maintenance::Maintenance::new(db.clone())),
+            maintenance: web::Data::new(maintenance::Maintenance::new(maintenance_db)),
             db,
+            tenancy,
             env: cfg.env,
             context_injector,
             locales,
@@ -1338,6 +1481,7 @@ pub(crate) struct AppStack {
     user_reader: auth::UserReader,
     enabled_modules: modules::EnabledModules,
     config_installs: Vec<modules::ParsedConfig>,
+    tenancy: Option<web::Data<tenancy::TenancyState>>,
 }
 
 impl AppStack {
@@ -1347,6 +1491,7 @@ impl AppStack {
             data: web::Data::new(self.app_data()),
             args,
             configs: self.config_installs.clone(),
+            tenancy: self.tenancy.as_ref().map(|state| state.registry.clone()),
         }
     }
 
@@ -1395,6 +1540,7 @@ impl AppStack {
         let request_known_langs = self.known_langs.clone();
         let config_installs = self.config_installs.clone();
         let has_users = self.user_reader.0.is_some();
+        let tenancy = self.tenancy.clone();
         let mut app = App::new()
             .app_data(self.page_contexts.clone())
             .app_data(self.user_reader)
@@ -1416,6 +1562,12 @@ impl AppStack {
                 i18n::apply_request_locale(&request_selector, &request_known_langs, &mut req);
                 srv.call(req)
             })
+            // Tenancy: which site (portal, tenant) the host names, and the
+            // cross-origin guard. Passes everything through in an app
+            // without tenancy. After `NormalizePath`, inside `ErrorHandlers`
+            // (an unknown host gets the themed 404) and before the
+            // maintenance switch, which reads the site.
+            .wrap(actix_web::middleware::from_fn(tenancy::host::middleware))
             .wrap(NormalizePath::trim())
             .wrap(
                 ErrorHandlers::new()
@@ -1490,6 +1642,21 @@ impl AppStack {
             app = app.configure(move |cfg| (config.install)(cfg));
         }
 
+        if let Some(tenancy) = tenancy {
+            app = app.app_data(tenancy.clone());
+            return app
+                .service(portal_scope(env, theme_stack.clone()))
+                .service(tenant_scope(
+                    env,
+                    theme_stack,
+                    tenancy.def.tenant_routes,
+                    configure_fn,
+                    api_docs,
+                    module_routes,
+                    model_routes,
+                ));
+        }
+
         if let Some(ref configure_fn) = configure_fn {
             let cf = configure_fn.clone();
             app = app.configure(move |cfg| (cf)(cfg));
@@ -1534,25 +1701,106 @@ impl AppStack {
         let _ = std::fs::create_dir_all("./uploads");
         // Everything no route claimed: theme assets, child theme first
         // (in dev, the themes' dev servers get the first try).
-        let assets = theme_stack.clone();
-        app.service(uploads_service()).default_service(web::to(
-            move |req: actix_web::HttpRequest| {
-                let assets = assets.clone();
-                async move {
-                    if env == Env::Dev {
-                        for server in assets.dev_servers() {
-                            if let Ok(res) = forward_to_dev_server(server, &req).await {
-                                return Ok::<HttpResponse, actix_web::Error>(res);
-                            }
-                        }
-                    }
-                    let path = req.path().trim_start_matches('/');
-                    Ok(serve_asset(&assets, path, req.method().as_str())
-                        .unwrap_or_else(|_| HttpResponse::NotFound().finish()))
-                }
-            },
-        ))
+        app.service(uploads_service())
+            .default_service(asset_route(env, theme_stack))
     }
+}
+
+/// Serves what no route claimed: theme assets, child theme first (in dev,
+/// the themes' dev servers get the first try), else 404.
+fn asset_route(env: Env, assets: std::sync::Arc<themes::ThemeStack>) -> actix_web::Route {
+    web::to(move |req: actix_web::HttpRequest| {
+        let assets = assets.clone();
+        async move {
+            if env == Env::Dev {
+                for server in assets.dev_servers() {
+                    if let Ok(res) = forward_to_dev_server(server, &req).await {
+                        return Ok::<HttpResponse, actix_web::Error>(res);
+                    }
+                }
+            }
+            let path = req.path().trim_start_matches('/');
+            Ok(serve_asset(&assets, path, req.method().as_str())
+                .unwrap_or_else(|_| HttpResponse::NotFound().finish()))
+        }
+    })
+}
+
+/// Whether the request's site (see [`tenancy::Site`]) is the portal (`true`)
+/// or a tenant (`false`).
+fn site_guard(portal: bool) -> impl actix_web::guard::Guard {
+    actix_web::guard::fn_guard(move |ctx| match ctx.req_data().get::<tenancy::Site>() {
+        Some(tenancy::Site::Portal(_)) => portal,
+        Some(tenancy::Site::Tenant(_)) => !portal,
+        None => false,
+    })
+}
+
+/// The portal's routes, with tenancy: its own pages, the auth module's
+/// flows on the platform database (accounts are portal accounts, so the
+/// signed-in user is read as a [`structs::DefaultRole`]), and the operator's
+/// admin settings.
+fn portal_scope(
+    env: Env,
+    theme_stack: std::sync::Arc<themes::ThemeStack>,
+) -> actix_web::Scope<
+    impl actix_web::dev::ServiceFactory<
+        actix_web::dev::ServiceRequest,
+        Config = (),
+        Response = ServiceResponse,
+        Error = actix_web::Error,
+        InitError = (),
+    >,
+> {
+    web::scope("")
+        .guard(site_guard(true))
+        .app_data(auth::UserReader(Some(
+            auth::read_current_user::<structs::DefaultRole>,
+        )))
+        .configure(tenancy::portal::mount)
+        .configure(auth_module::mount::<structs::DefaultRole>)
+        .configure(settings::routes)
+        .default_service(asset_route(env, theme_stack))
+}
+
+/// A tenant's routes, with tenancy: everything the app declares (its own
+/// routes first, so they win), the tenant's sign-in and member pages, API
+/// docs, modules and the generated CRUD. No uploads yet (they would need a
+/// directory per tenant) and no admin settings (the operator's, on the
+/// portal).
+#[allow(clippy::too_many_arguments)]
+fn tenant_scope(
+    env: Env,
+    theme_stack: std::sync::Arc<themes::ThemeStack>,
+    tenant_routes: fn(&mut web::ServiceConfig),
+    configure_fn: Option<std::sync::Arc<ConfigureFn>>,
+    api_docs: Option<std::sync::Arc<models::openapi::ApiDocs>>,
+    module_routes: Vec<fn(&mut web::ServiceConfig)>,
+    model_routes: Option<ModelRoutesFn>,
+) -> actix_web::Scope<
+    impl actix_web::dev::ServiceFactory<
+        actix_web::dev::ServiceRequest,
+        Config = (),
+        Response = ServiceResponse,
+        Error = actix_web::Error,
+        InitError = (),
+    >,
+> {
+    let mut scope = web::scope("").guard(site_guard(false));
+    if let Some(configure_fn) = configure_fn {
+        scope = scope.configure(move |cfg| (configure_fn)(cfg));
+    }
+    scope = scope.configure(tenant_routes);
+    if let Some(docs) = api_docs {
+        scope = scope.configure(models::openapi::routes(docs));
+    }
+    for module_cfg in module_routes {
+        scope = scope.configure(module_cfg);
+    }
+    if let Some(model_routes) = model_routes {
+        scope = scope.configure(move |cfg| (model_routes)(cfg));
+    }
+    scope.default_service(asset_route(env, theme_stack))
 }
 
 /// Creates the `SQLite` database file if needed, connects the pool, runs
@@ -1588,13 +1836,7 @@ async fn init_db(
     // across a process crash; only a host power loss can cost the last
     // transactions, which is the accepted trade for an order-of-magnitude
     // faster write path.
-    let connect_options = database_url
-        .parse::<sqlx::sqlite::SqliteConnectOptions>()
-        .expect("Failed to parse DATABASE_URL")
-        .foreign_keys(true)
-        .busy_timeout(std::time::Duration::from_secs(5))
-        .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
-        .synchronous(sqlx::sqlite::SqliteSynchronous::Normal);
+    let connect_options = sqlite_options(database_url).expect("Failed to parse DATABASE_URL");
 
     let db_pool = sqlx::sqlite::SqlitePoolOptions::new()
         .connect_with(connect_options)
@@ -1654,21 +1896,96 @@ async fn init_db(
     Ok(db_pool)
 }
 
-/// Registers the app's cron jobs (on their own DB pool) and starts the
-/// scheduler if any job was added. Panics on failure — see [`FrameworkApp::run`].
+/// The connection settings every database of the app gets (see
+/// [`init_db`] for why each one).
+pub(crate) fn tune_sqlite(
+    options: sqlx::sqlite::SqliteConnectOptions,
+) -> sqlx::sqlite::SqliteConnectOptions {
+    options
+        .foreign_keys(true)
+        .busy_timeout(std::time::Duration::from_secs(5))
+        .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
+        .synchronous(sqlx::sqlite::SqliteSynchronous::Normal)
+}
+
+/// `url` parsed, with [`tune_sqlite`]'s settings.
+pub(crate) fn sqlite_options(url: &str) -> Result<sqlx::sqlite::SqliteConnectOptions, sqlx::Error> {
+    Ok(tune_sqlite(url.parse()?))
+}
+
+/// Runs `migrator` on one connection of `pool` with foreign-key enforcement
+/// off (see [`init_db`] for why), then reports foreign-key violations and
+/// turns enforcement back on before the connection returns to the pool. On
+/// one pooled connection rather than a fresh one, so it works for in-memory
+/// databases too.
+///
+/// # Errors
+///
+/// The migration's or the database's failure, as text.
+pub(crate) async fn migrate_on(
+    pool: &SqlitePool,
+    migrator: &sqlx::migrate::Migrator,
+) -> Result<(), String> {
+    let mut conn = pool.acquire().await.map_err(|e| e.to_string())?;
+    sqlx::query("PRAGMA foreign_keys = OFF")
+        .execute(&mut *conn)
+        .await
+        .map_err(|e| e.to_string())?;
+    let migrated = migrator.run_direct(&mut *conn).await;
+    let violations: Result<Vec<(String, String)>, sqlx::Error> =
+        sqlx::query_as("SELECT \"table\", parent FROM pragma_foreign_key_check")
+            .fetch_all(&mut *conn)
+            .await;
+    sqlx::query("PRAGMA foreign_keys = ON")
+        .execute(&mut *conn)
+        .await
+        .map_err(|e| e.to_string())?;
+    migrated.map_err(|e| e.to_string())?;
+    if let Some((table, parent)) = violations.map_err(|e| e.to_string())?.first() {
+        warn!(
+            table = %table,
+            parent = %parent,
+            "database has foreign key violations after migrations"
+        );
+    }
+    Ok(())
+}
+
+/// What [`AppData::db`] is in an app with tenancy: an empty in-memory
+/// database that refuses every write (`PRAGMA query_only`). Every tenant has
+/// its own database and the right one is `req.db()`; code that still uses
+/// `data.db` fails ("no such table") instead of reading or writing the wrong
+/// data — and can't even create a table that all tenants would share.
+pub(crate) fn closed_pool() -> SqlitePool {
+    use std::str::FromStr as _;
+    let options = sqlx::sqlite::SqliteConnectOptions::from_str("sqlite::memory:")
+        .expect("`sqlite::memory:` is a valid URL")
+        .pragma("query_only", "ON");
+    sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_lazy_with(options)
+}
+
+/// Registers the app's cron jobs (on their own DB pool, or `given` — the
+/// closed pool with tenancy) and starts the scheduler if any job was added.
+/// Panics on failure — see [`FrameworkApp::run`].
 async fn start_cron_scheduler(
     cronjobs_fn: Option<CronjobsFn>,
     module_crons: Vec<modules::ModuleCronFn>,
     database_url: &str,
+    given: Option<SqlitePool>,
 ) {
     let mut sched = JobScheduler::new()
         .await
         .expect("Failed to create job scheduler");
 
     if cronjobs_fn.is_some() || !module_crons.is_empty() {
-        let cron_db_pool = SqlitePool::connect(database_url)
-            .await
-            .expect("Failed to create cron database pool");
+        let cron_db_pool = match given {
+            Some(pool) => pool,
+            None => SqlitePool::connect(database_url)
+                .await
+                .expect("Failed to create cron database pool"),
+        };
 
         // Modules first, app second — purely cosmetic for job ordering; every
         // job carries its own schedule.
@@ -2022,8 +2339,8 @@ pub fn stamp_template_scripts(source: &str) -> std::borrow::Cow<'_, str> {
                 .get(after_tag)
                 .is_some_and(|b| *b == b'>' || b.is_ascii_whitespace());
             if boundary_ok {
-                let tag_end = find_bytes(&bytes[after_tag..], b">")
-                    .map_or(bytes.len(), |at| after_tag + at);
+                let tag_end =
+                    find_bytes(&bytes[after_tag..], b">").map_or(bytes.len(), |at| after_tag + at);
                 let tag = &source[after_tag..tag_end];
                 let is_data_block =
                     tag.contains("application/json") || tag.contains("application/ld+json");
@@ -2183,22 +2500,28 @@ pub fn health_routes(cfg: &mut web::ServiceConfig) {
     );
     cfg.route(
         "/readyz",
-        web::get().to(|data: web::Data<AppData>| async move {
-            match sqlx::query_scalar::<_, i64>("SELECT 1")
-                .fetch_one(&data.db)
-                .await
-            {
-                Ok(_) => HttpResponse::Ok().content_type("text/plain").body("ready"),
-                Err(err) => {
-                    // Logged, because an instance dropping out of rotation is
-                    // worth a line even though the response is terse.
-                    error!("readiness check failed: {err}");
-                    HttpResponse::ServiceUnavailable()
-                        .content_type("text/plain")
-                        .body("not ready")
+        web::get().to(
+            |req: actix_web::HttpRequest, data: web::Data<AppData>| async move {
+                // With tenancy: the platform database, which every request needs.
+                let db = req
+                    .app_data::<web::Data<tenancy::TenancyState>>()
+                    .map_or_else(|| data.db.clone(), |state| state.platform().clone());
+                match sqlx::query_scalar::<_, i64>("SELECT 1")
+                    .fetch_one(&db)
+                    .await
+                {
+                    Ok(_) => HttpResponse::Ok().content_type("text/plain").body("ready"),
+                    Err(err) => {
+                        // Logged, because an instance dropping out of rotation is
+                        // worth a line even though the response is terse.
+                        error!("readiness check failed: {err}");
+                        HttpResponse::ServiceUnavailable()
+                            .content_type("text/plain")
+                            .body("not ready")
+                    }
                 }
-            }
-        }),
+            },
+        ),
     );
 }
 
@@ -2337,7 +2660,13 @@ where
     let data = req.app_data::<web::Data<AppData>>().cloned().unwrap();
     let status = res.status();
 
-    let is_logged_in = crate::auth::read_jwt::<crate::structs::DefaultRole>(&req).is_ok();
+    // With tenancy, any valid session of the site counts (a tenant's roles
+    // are the app's, not `DefaultRole`'s).
+    let is_logged_in = if tenancy::site(&req).is_some() {
+        crate::auth::has_session(&req)
+    } else {
+        crate::auth::read_jwt::<crate::structs::DefaultRole>(&req).is_ok()
+    };
 
     let (template, final_status) = match status {
         StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
@@ -2583,8 +2912,9 @@ mod tests {
         let nonce = ScriptNonce("abc123".to_string());
         let source = r#"<head><meta name="astro-view-transitions-enabled" content="true"><script>a</script></head>"#;
         let stamped = stamp_template_scripts(source);
-        let out = fill_template_nonces(&inject_client_router_nonce_bridge(&stamped, &nonce), &nonce)
-            .into_owned();
+        let out =
+            fill_template_nonces(&inject_client_router_nonce_bridge(&stamped, &nonce), &nonce)
+                .into_owned();
         // Right after the marker, and nonced like the theme's own scripts.
         assert!(out.contains(
             r#"content="true"><script nonce="abc123">(function(){var n=document.currentScript.nonce;"#
@@ -2621,14 +2951,20 @@ mod tests {
         unchanged(r#"{{ "<script>" | safe }}{% if a == "<script>" %}{% endif %}{# <script> #}"#);
         // …but a real tag after them still counts, with any UTF-8 before it.
         let out = stamp_template_scripts("{{ x }} – é <script>a</script>");
-        assert!(out.starts_with("{{ x }} – é <script nonce=\"fse-csp-"), "{out}");
+        assert!(
+            out.starts_with("{{ x }} – é <script nonce=\"fse-csp-"),
+            "{out}"
+        );
     }
 
     #[test]
     fn renders_without_a_request_lose_the_placeholder() {
         let stamped = stamp_template_scripts("<p>Hi</p><script>a</script>").into_owned();
         assert!(stamped.contains("fse-csp-"));
-        assert_eq!(strip_template_nonces(stamped), "<p>Hi</p><script>a</script>");
+        assert_eq!(
+            strip_template_nonces(stamped),
+            "<p>Hi</p><script>a</script>"
+        );
     }
 
     #[test]
@@ -2794,7 +3130,7 @@ mod tests {
         .with_file("index.html", "hi");
         let stack = FrameworkApp::new()
             .theme(theme)
-            .into_stack(std::sync::Arc::new(cfg), db, TemplateMode::Strict)
+            .into_stack(std::sync::Arc::new(cfg), db, TemplateMode::Strict, None)
             .unwrap();
         let app = actix_web::test::init_service(stack.app()).await;
         let call = |peer: &str, xff: &str| {
@@ -2809,10 +3145,19 @@ mod tests {
         };
 
         // Through the proxy: two clients, two buckets.
-        assert_eq!(call("10.0.0.2:1", "203.0.113.1").await.status(), StatusCode::OK);
-        assert_eq!(call("10.0.0.2:1", "203.0.113.2").await.status(), StatusCode::OK);
+        assert_eq!(
+            call("10.0.0.2:1", "203.0.113.1").await.status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            call("10.0.0.2:1", "203.0.113.2").await.status(),
+            StatusCode::OK
+        );
         // Directly: the second request is the same client, whatever it claims.
-        assert_eq!(call("198.51.100.9:1", "203.0.113.3").await.status(), StatusCode::OK);
+        assert_eq!(
+            call("198.51.100.9:1", "203.0.113.3").await.status(),
+            StatusCode::OK
+        );
         assert_eq!(
             call("198.51.100.9:1", "203.0.113.4").await.status(),
             StatusCode::TOO_MANY_REQUESTS

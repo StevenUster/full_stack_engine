@@ -217,5 +217,71 @@
     "heading": "We'll be right back",
     "text": "This site is being updated. Please try again in a few minutes.",
     "admin_login": "Administrator sign-in"
+  },
+  "tenancy": {
+    "nav": {
+      "tenants": "Tenants",
+      "switch": "Switch tenant",
+      "account": "Account"
+    },
+    "chooser": {
+      "title": "Your tenants",
+      "intro": "Choose where you want to work.",
+      "open": "Open",
+      "none": "You don't belong to any tenant yet. Create one, or ask an admin of an existing one to invite this email address.",
+      "create": "Create a tenant",
+      "limit": "You have created as many tenants as an account may.",
+      "invites_title": "Invitations",
+      "invited_to": "Invitation to",
+      "as_role": "as",
+      "accept": "Accept",
+      "decline": "Decline"
+    },
+    "new": {
+      "title": "Create a tenant",
+      "intro": "A tenant is your company's own space, with its own data, users and address.",
+      "name": "Company name",
+      "slug": "Address",
+      "slug_help": "Lowercase letters, digits and hyphens, 3 to 40 characters. It can't be changed later.",
+      "submit": "Create tenant",
+      "cancel": "Cancel"
+    },
+    "errors": {
+      "access_denied": "You don't have access to this tenant (any more).",
+      "name_invalid": "Please enter a name of up to 100 characters.",
+      "slug_invalid": "The address must be 3 to 40 lowercase letters, digits or hyphens, and can't start or end with a hyphen.",
+      "slug_reserved": "This address is reserved. Please choose another one.",
+      "slug_taken": "This address is taken. Please choose another one.",
+      "not_verified": "Please confirm your email address first.",
+      "tenant_limit": "You have created as many tenants as an account may.",
+      "signups_paused": "No new tenants can be created right now. Please try again tomorrow.",
+      "last_tenant_admin": "You are the only admin of a tenant. Make someone else an admin there before deleting your account.",
+      "invalid_email": "Please enter a valid email address.",
+      "invalid_role": "Please choose a role.",
+      "invite_limit": "Too many invitations today. Please try again tomorrow.",
+      "already_member": "This person is already a member."
+    },
+    "messages": {
+      "invited": "Invitation sent.",
+      "invite_revoked": "Invitation withdrawn."
+    },
+    "members": {
+      "invite_title": "Invite a member",
+      "invite_desc": "They accept with an account for exactly this email address.",
+      "email": "Email",
+      "role": "Role",
+      "send": "Send invitation",
+      "pending": "Pending invitations",
+      "expires": "Expires",
+      "revoke": "Withdraw"
+    },
+    "invite_email": {
+      "subject": "You have been invited",
+      "header": "You have been invited",
+      "body": "You have been invited to join this tenant:",
+      "cta": "Accept the invitation",
+      "fallback": "If the button doesn't work, copy this link into your browser:",
+      "footer": "Sign in or register with this email address to accept. If you didn't expect this invitation, you can ignore this email."
+    }
   }
 }

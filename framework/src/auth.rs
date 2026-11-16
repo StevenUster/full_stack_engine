@@ -245,16 +245,102 @@ pub fn create_session_jwt<R: Role>(
     .map_err(|_| JwtError::JwtEncodingError)
 }
 
+/// A tenant session's JWT (see [`crate::tenancy`]): the usual claims plus
+/// `aud` (`t:<tenant id>`, so the token is refused on every other site) and
+/// `acc` (the portal account behind it, whose own revocation ends it too).
+/// Decoded as [`Claims`], which ignores the two extra fields.
+#[derive(serde::Serialize)]
+struct TenantSessionClaims<'a, R: Role> {
+    sub: i64,
+    role: &'a R,
+    exp: u64,
+    iat: u64,
+    aud: String,
+    acc: i64,
+}
+
+/// What a session token says, including the account of a tenant session.
+#[derive(serde::Deserialize)]
+#[serde(bound(deserialize = "R: Role"))]
+struct SessionToken<R: Role> {
+    sub: i64,
+    role: R,
+    exp: u64,
+    #[serde(default)]
+    iat: u64,
+    #[serde(default)]
+    acc: Option<i64>,
+}
+
+/// Signs a tenant session for profile `user_id` of tenant `tenant_id`,
+/// belonging to portal account `account_id`, valid for one hour.
+pub(crate) fn create_tenant_session_jwt<R: Role>(
+    user_id: i64,
+    role: &R,
+    tenant_id: i64,
+    account_id: i64,
+    secret: &str,
+) -> Result<String, JwtError> {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(JwtError::ExpirationError)?
+        .as_secs();
+    let claims = TenantSessionClaims {
+        sub: user_id,
+        role,
+        exp: now + 3600,
+        iat: now,
+        aud: crate::tenancy::audience(tenant_id),
+        acc: account_id,
+    };
+    encode(
+        &Header::default(),
+        &claims,
+        &EncodingKey::from_secret(secret.as_bytes()),
+    )
+    .map_err(|_| JwtError::JwtEncodingError)
+}
+
+/// The session cookie's name. `token`, except in an app with tenancy outside
+/// development: there it is `__Host-token`, which a browser only accepts
+/// from the exact host, over HTTPS, for `/` — so a page on one subdomain
+/// can't plant a session cookie that another subdomain would read.
+fn cookie_name(with_tenancy: bool, env: crate::Env) -> &'static str {
+    if with_tenancy && env != crate::Env::Dev {
+        "__Host-token"
+    } else {
+        "token"
+    }
+}
+
 /// The session cookie carrying `jwt`: `HttpOnly`, `SameSite=Strict` (the
 /// framework's CSRF defence — a cross-site form never carries it), `Secure`
 /// outside development, one hour. The only way app code should set the
-/// `token` cookie.
+/// `token` cookie (in an app with tenancy: [`session_cookie_in`]).
 #[must_use]
 pub fn token_cookie(data: &crate::AppData, jwt: String) -> actix_web::cookie::Cookie<'static> {
-    actix_web::cookie::Cookie::build("token", jwt)
+    build_token_cookie(cookie_name(false, data.env), data.env, jwt)
+}
+
+/// [`token_cookie`] under the request's cookie name.
+pub(crate) fn token_cookie_for(
+    req: &HttpRequest,
+    data: &crate::AppData,
+    jwt: String,
+) -> actix_web::cookie::Cookie<'static> {
+    let with_tenancy = crate::tenancy::site(req).is_some();
+    build_token_cookie(cookie_name(with_tenancy, data.env), data.env, jwt)
+}
+
+fn build_token_cookie(
+    name: &'static str,
+    env: crate::Env,
+    jwt: String,
+) -> actix_web::cookie::Cookie<'static> {
+    actix_web::cookie::Cookie::build(name, jwt)
         .path("/")
         .same_site(actix_web::cookie::SameSite::Strict)
-        .secure(data.env != crate::Env::Dev)
+        .secure(env != crate::Env::Dev)
         .max_age(actix_web::cookie::time::Duration::hours(1))
         .http_only(true)
         .finish()
@@ -284,6 +370,36 @@ pub fn session_cookie<R: Role>(
     ))
 }
 
+/// A fresh session cookie for the request's site — [`session_cookie`] for an
+/// app that may run with tenancy: on a tenant host the token is bound to the
+/// tenant and to the member's portal account, elsewhere it is the plain one.
+///
+/// # Errors
+///
+/// When `user_id` is no member of the request's tenant; JWT or database
+/// failures.
+pub async fn session_cookie_in<R: Role>(
+    req: &HttpRequest,
+    user_id: i64,
+    role: &R,
+) -> crate::error::AppResult<actix_web::cookie::Cookie<'static>> {
+    let data = req
+        .app_data::<actix_web::web::Data<crate::AppData>>()
+        .ok_or_else(|| crate::error::AppError::Internal("AppData missing".into()))?;
+    let jwt = match crate::tenancy::site(req) {
+        Some(crate::tenancy::Site::Tenant(tenant)) => {
+            let account =
+                crate::tenancy::platform::profile_account(&tenant.platform, tenant.id, user_id)
+                    .await?
+                    .ok_or_else(|| crate::error::AppError::NotFound("no such member".into()))?;
+            create_tenant_session_jwt(user_id, role, tenant.id, account, data.jwt_secret())
+        }
+        _ => create_session_jwt(user_id, role, data.jwt_secret()),
+    }
+    .map_err(|e| crate::error::AppError::Internal(format!("JWT creation error: {e}")))?;
+    Ok(token_cookie_for(req, data, jwt))
+}
+
 /// The cookie that ends a session (empty, expired, same attributes).
 #[must_use]
 pub fn logout_cookie(data: &crate::AppData) -> actix_web::cookie::Cookie<'static> {
@@ -292,34 +408,96 @@ pub fn logout_cookie(data: &crate::AppData) -> actix_web::cookie::Cookie<'static
     cookie
 }
 
-/// Reads and validates the JWT from the request's `token` cookie.
+/// [`logout_cookie`] under the request's cookie name.
+pub(crate) fn logout_cookie_for(
+    req: &HttpRequest,
+    data: &crate::AppData,
+) -> actix_web::cookie::Cookie<'static> {
+    let mut cookie = token_cookie_for(req, data, String::new());
+    cookie.set_max_age(actix_web::cookie::time::Duration::seconds(0));
+    cookie
+}
+
+/// Reads and validates the JWT from the request's session cookie.
+///
+/// With tenancy the token must belong to the request's site: a tenant's
+/// sessions carry that tenant as their audience and are refused everywhere
+/// else, and the portal refuses every token that names an audience.
 ///
 /// # Errors
 ///
-/// Returns [`JwtError`] if the cookie is missing or the token is invalid or
-/// expired.
+/// Returns [`JwtError`] if the cookie is missing or the token is invalid,
+/// expired, or for another site.
 pub fn read_jwt<R: Role>(req: &HttpRequest) -> Result<Claims<R>, JwtError> {
+    read_session::<R>(req).map(|(claims, _)| claims)
+}
+
+/// [`read_jwt`] plus, for a tenant session, the portal account behind it.
+pub(crate) fn read_session<R: Role>(
+    req: &HttpRequest,
+) -> Result<(Claims<R>, Option<i64>), JwtError> {
+    let (token, for_tenant) = decode_session::<SessionToken<R>>(req)?;
+    // A tenant session without its account could outlive a revocation in
+    // the portal; none is ever minted, so one is refused.
+    if for_tenant && token.acc.is_none() {
+        return Err(JwtError::JwtDecodingError);
+    }
+    Ok((
+        Claims {
+            sub: token.sub,
+            role: token.role,
+            exp: token.exp,
+            iat: token.iat,
+        },
+        token.acc,
+    ))
+}
+
+/// Whether the request carries a valid session token for its site, whatever
+/// its role — for deciding which error page to show. Nothing else trusts it:
+/// it neither checks the role nor whether the session was revoked.
+pub(crate) fn has_session(req: &HttpRequest) -> bool {
+    decode_session::<serde::de::IgnoredAny>(req).is_ok()
+}
+
+/// Decodes the request's session cookie into `T`, validating signature,
+/// expiry and — with tenancy — the site: without an expected audience (no
+/// tenancy, or the portal) jsonwebtoken refuses any token that carries one,
+/// so a tenant's token can't sign in there; on a tenant host the audience is
+/// required and must be its own. Also returns whether it was a tenant's.
+fn decode_session<T: serde::de::DeserializeOwned>(
+    req: &HttpRequest,
+) -> Result<(T, bool), JwtError> {
+    let data = req
+        .app_data::<actix_web::web::Data<crate::AppData>>()
+        .ok_or(JwtError::SecretNotSet)?;
+    let site = crate::tenancy::site(req);
     let token = req
-        .cookie("token")
+        .cookie(cookie_name(site.is_some(), data.env))
         .ok_or(JwtError::TokenNotFound)?
         .value()
         .to_string();
 
-    let data = req
-        .app_data::<actix_web::web::Data<crate::AppData>>()
-        .ok_or(JwtError::SecretNotSet)?;
-    let secret = data.jwt_secret();
+    let decoding_key = DecodingKey::from_secret(data.jwt_secret().as_bytes());
+    let mut validation = Validation::new(jsonwebtoken::Algorithm::HS256);
+    let audience = site.as_ref().and_then(crate::tenancy::Site::audience);
+    if let Some(audience) = &audience {
+        validation.set_audience(&[audience]);
+        validation.set_required_spec_claims(&["exp", "aud"]);
+    }
 
-    let decoding_key = DecodingKey::from_secret(secret.as_bytes());
-    let validation = Validation::new(jsonwebtoken::Algorithm::HS256);
-
-    let token_data =
-        decode::<Claims<R>>(&token, &decoding_key, &validation).map_err(|e| match e.kind() {
+    let claims = decode::<T>(&token, &decoding_key, &validation)
+        .map_err(|e| match e.kind() {
             jsonwebtoken::errors::ErrorKind::ExpiredSignature => JwtError::JwtExpired,
             _ => JwtError::JwtDecodingError,
-        })?;
+        })?
+        .claims;
+    Ok((claims, audience.is_some()))
+}
 
-    Ok(token_data.claims)
+/// The request's key in the session cache: its tenant's id, 0 otherwise.
+pub(crate) fn site_key(req: &HttpRequest) -> u64 {
+    crate::tenancy::site(req).map_or(0, |site| site.cache_key())
 }
 
 /// How long a user's session-revocation cutoff is trusted without re-reading
@@ -369,20 +547,29 @@ struct SessionCache {
 impl SessionCache {
     /// The generation to hand back to [`SessionCache::store_if_current`].
     fn generation(&self) -> u64 {
-        *self.generation.lock().unwrap_or_else(PoisonError::into_inner)
+        *self
+            .generation
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Caches `cutoff` unless an invalidation happened since `seen` was read —
     /// in which case `cutoff` may predate a revocation and is left uncached.
     fn store_if_current(&self, key: (u64, i64), cutoff: Option<i64>, seen: u64) {
-        let generation = self.generation.lock().unwrap_or_else(PoisonError::into_inner);
+        let generation = self
+            .generation
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         if *generation == seen {
             self.entries.insert(key, cutoff);
         }
     }
 
     fn invalidate(&self, user_id: i64) {
-        let mut generation = self.generation.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut generation = self
+            .generation
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         *generation = generation.wrapping_add(1);
         // moka guarantees `get` no longer returns a matching entry once this
         // returns, even though the entries themselves are evicted lazily.
@@ -621,10 +808,10 @@ impl<R: Role> FromRequest for AuthUser<R> {
     fn from_request(req: &HttpRequest, _: &mut Payload) -> Self::Future {
         let req = req.clone();
         Box::pin(async move {
-            let claims = read_jwt::<R>(&req)
+            let (claims, account) = read_session::<R>(&req)
                 .map_err(AuthError::from)
                 .map_err(Error::from)?;
-            check_session(&req, claims.sub, claims.iat).await?;
+            check_session(&req, claims.sub, claims.iat, account).await?;
             Ok(AuthUser { claims })
         })
     }
@@ -635,17 +822,40 @@ impl<R: Role> FromRequest for AuthUser<R> {
 /// `sessions_valid_after` cutoff. Bumping that column (on role change,
 /// password reset, ...) or deleting the user therefore invalidates
 /// outstanding tokens immediately, instead of waiting for `exp`.
-async fn check_session(req: &HttpRequest, user_id: i64, iat: u64) -> Result<(), Error> {
+///
+/// With tenancy the user is looked up in the request's site's database, and
+/// a tenant session must also postdate its portal account's cutoff — so
+/// logging out of the portal, resetting the password, changing the email or
+/// deleting the account ends every tenant session at once.
+async fn check_session(
+    req: &HttpRequest,
+    user_id: i64,
+    iat: u64,
+    account: Option<i64>,
+) -> Result<(), Error> {
     let data = req
         .app_data::<actix_web::web::Data<crate::AppData>>()
         .ok_or_else(|| Error::from(AuthError::from(JwtError::SecretNotSet)))?;
+    let site = crate::tenancy::site(req);
+    let (db, key) = match &site {
+        Some(site) => (site.db().clone(), site.cache_key()),
+        None => (data.db.clone(), 0),
+    };
 
     // Cached for `SESSION_CUTOFF_TTL`; this used to be a database
     // round-trip on every authenticated request.
-    if session_is_current(&data.db, 0, user_id, iat)
+    let mut current = session_is_current(&db, key, user_id, iat)
         .await
-        .map_err(actix_web::error::ErrorInternalServerError)?
-    {
+        .map_err(actix_web::error::ErrorInternalServerError)?;
+    if current && let Some(crate::tenancy::Site::Tenant(tenant)) = &site {
+        current = match account {
+            Some(account) => session_is_current(&tenant.platform, 0, account, iat)
+                .await
+                .map_err(actix_web::error::ErrorInternalServerError)?,
+            None => false,
+        };
+    }
+    if current {
         Ok(())
     } else {
         Err(Error::from(AuthError::from(JwtError::Unauthorized)))
@@ -654,9 +864,10 @@ async fn check_session(req: &HttpRequest, user_id: i64, iat: u64) -> Result<(), 
 
 /// Reads the session's user without naming the app's role type — the
 /// app's role is known only to `FrameworkApp::models::<R>()`, which puts a
-/// [`UserReader`] for it in the app data.
+/// [`UserReader`] for it in the app data. Returns the token's `iat` and, for
+/// a tenant session, its portal account.
 pub(crate) type ReadUserFn =
-    fn(&HttpRequest) -> Result<(crate::models::CurrentUser, u64), JwtError>;
+    fn(&HttpRequest) -> Result<(crate::models::CurrentUser, u64, Option<i64>), JwtError>;
 
 /// The app's [`ReadUserFn`], in the app data (`None` when the app never
 /// named its role type).
@@ -665,9 +876,13 @@ pub(crate) struct UserReader(pub(crate) Option<ReadUserFn>);
 
 pub(crate) fn read_current_user<R: Role>(
     req: &HttpRequest,
-) -> Result<(crate::models::CurrentUser, u64), JwtError> {
-    let claims = read_jwt::<R>(req)?;
-    Ok((crate::models::CurrentUser::from_claims(&claims), claims.iat))
+) -> Result<(crate::models::CurrentUser, u64, Option<i64>), JwtError> {
+    let (claims, account) = read_session::<R>(req)?;
+    Ok((
+        crate::models::CurrentUser::from_claims(&claims),
+        claims.iat,
+        account,
+    ))
 }
 
 /// The signed-in user, for handlers that can't name the app's role type —
@@ -696,8 +911,8 @@ impl FromRequest for crate::models::CurrentUser {
                     "CurrentUser needs the app's role type: call FrameworkApp::models::<AppRole>()",
                 ));
             };
-            let (user, iat) = read(&req).map_err(AuthError::from).map_err(Error::from)?;
-            check_session(&req, user.id(), iat).await?;
+            let (user, iat, account) = read(&req).map_err(AuthError::from).map_err(Error::from)?;
+            check_session(&req, user.id(), iat, account).await?;
             Ok(user)
         })
     }

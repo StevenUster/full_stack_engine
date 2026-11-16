@@ -560,10 +560,13 @@ pub(crate) fn routes(docs: std::sync::Arc<ApiDocs>) -> impl Fn(&mut web::Service
         cfg.route(
             "/api/openapi.json",
             web::get().to(
-                move |data: web::Data<crate::AppData>, user: Option<CurrentUser>| {
+                move |req: actix_web::HttpRequest, user: Option<CurrentUser>| {
                     let docs = spec_docs.clone();
                     async move {
-                        HttpResponse::Ok().json(docs.build(&data.config.base_url(), user.as_ref()))
+                        // The request's own site: with tenancy, the tenant's
+                        // subdomain; otherwise `config.base_url()`.
+                        let base_url = crate::tenancy::RequestDb::base_url(&req);
+                        HttpResponse::Ok().json(docs.build(&base_url, user.as_ref()))
                     }
                 },
             ),

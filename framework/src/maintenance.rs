@@ -184,11 +184,20 @@ fn is_dev_server_asset(path: &str) -> bool {
 }
 
 /// A signed-in user (valid, unrevoked session) who may change admin
-/// settings.
+/// settings. With tenancy that is the platform operator on the portal only:
+/// a tenant's admin administers one tenant, not the platform.
 async fn may_bypass(req: &HttpRequest) -> bool {
-    CurrentUser::extract(req)
-        .await
-        .is_ok_and(|user| user.has_permission(WRITE_PERMISSION))
+    match crate::tenancy::site(req) {
+        None => CurrentUser::extract(req)
+            .await
+            .is_ok_and(|user| user.has_permission(WRITE_PERMISSION)),
+        Some(crate::tenancy::Site::Portal(_)) => {
+            crate::auth::AuthUser::<crate::structs::DefaultRole>::extract(req)
+                .await
+                .is_ok_and(|user| crate::structs::Role::is_admin(&user.claims.role))
+        }
+        Some(crate::tenancy::Site::Tenant(_)) => false,
+    }
 }
 
 /// `503` with the theme's `maintenance` page, or a plain-text notice when
@@ -258,7 +267,8 @@ pub(crate) async fn toggle(
 /// can sign in.
 pub(crate) fn command(ctx: crate::modules::CommandCtx) -> CommandResult {
     Box::pin(async move {
-        let state = Maintenance::new(ctx.db().clone());
+        // With tenancy the switch lives in the platform database.
+        let state = Maintenance::new(ctx.platform_db().clone());
         match ctx.args.first().map(String::as_str) {
             Some("on") => {
                 state.set(true).await?;

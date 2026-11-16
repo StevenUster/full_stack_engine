@@ -217,5 +217,71 @@
     "heading": "Wir sind gleich zurück",
     "text": "Die Seite wird gerade aktualisiert. Bitte versuche es in ein paar Minuten erneut.",
     "admin_login": "Anmeldung für Administratoren"
+  },
+  "tenancy": {
+    "nav": {
+      "tenants": "Mandanten",
+      "switch": "Mandant wechseln",
+      "account": "Konto"
+    },
+    "chooser": {
+      "title": "Deine Mandanten",
+      "intro": "Wähle, wo du arbeiten möchtest.",
+      "open": "Öffnen",
+      "none": "Du gehörst noch zu keinem Mandanten. Lege einen an oder bitte einen Admin eines bestehenden, diese E-Mail-Adresse einzuladen.",
+      "create": "Mandanten anlegen",
+      "limit": "Du hast so viele Mandanten angelegt, wie ein Konto darf.",
+      "invites_title": "Einladungen",
+      "invited_to": "Einladung zu",
+      "as_role": "als",
+      "accept": "Annehmen",
+      "decline": "Ablehnen"
+    },
+    "new": {
+      "title": "Mandanten anlegen",
+      "intro": "Ein Mandant ist der eigene Bereich deines Unternehmens, mit eigenen Daten, Benutzern und eigener Adresse.",
+      "name": "Firmenname",
+      "slug": "Adresse",
+      "slug_help": "Kleinbuchstaben, Ziffern und Bindestriche, 3 bis 40 Zeichen. Sie kann später nicht geändert werden.",
+      "submit": "Mandanten anlegen",
+      "cancel": "Abbrechen"
+    },
+    "errors": {
+      "access_denied": "Du hast (nicht mehr) Zugriff auf diesen Mandanten.",
+      "name_invalid": "Bitte gib einen Namen mit höchstens 100 Zeichen ein.",
+      "slug_invalid": "Die Adresse muss aus 3 bis 40 Kleinbuchstaben, Ziffern oder Bindestrichen bestehen und darf nicht mit einem Bindestrich beginnen oder enden.",
+      "slug_reserved": "Diese Adresse ist reserviert. Bitte wähle eine andere.",
+      "slug_taken": "Diese Adresse ist vergeben. Bitte wähle eine andere.",
+      "not_verified": "Bitte bestätige zuerst deine E-Mail-Adresse.",
+      "tenant_limit": "Du hast so viele Mandanten angelegt, wie ein Konto darf.",
+      "signups_paused": "Gerade können keine neuen Mandanten angelegt werden. Bitte versuche es morgen wieder.",
+      "last_tenant_admin": "Du bist der einzige Admin eines Mandanten. Mache dort zuerst jemand anderen zum Admin, bevor du dein Konto löschst.",
+      "invalid_email": "Bitte gib eine gültige E-Mail-Adresse ein.",
+      "invalid_role": "Bitte wähle eine Rolle.",
+      "invite_limit": "Heute wurden zu viele Einladungen verschickt. Bitte versuche es morgen wieder.",
+      "already_member": "Diese Person ist bereits Mitglied."
+    },
+    "messages": {
+      "invited": "Einladung verschickt.",
+      "invite_revoked": "Einladung zurückgezogen."
+    },
+    "members": {
+      "invite_title": "Mitglied einladen",
+      "invite_desc": "Angenommen wird mit einem Konto für genau diese E-Mail-Adresse.",
+      "email": "E-Mail",
+      "role": "Rolle",
+      "send": "Einladung senden",
+      "pending": "Offene Einladungen",
+      "expires": "Gültig bis",
+      "revoke": "Zurückziehen"
+    },
+    "invite_email": {
+      "subject": "Du wurdest eingeladen",
+      "header": "Du wurdest eingeladen",
+      "body": "Du wurdest zu diesem Mandanten eingeladen:",
+      "cta": "Einladung annehmen",
+      "fallback": "Falls der Button nicht funktioniert, kopiere bitte den folgenden Link in deinen Browser:",
+      "footer": "Melde dich mit dieser E-Mail-Adresse an oder registriere dich, um anzunehmen. Falls du keine Einladung erwartet hast, kannst du diese E-Mail ignorieren."
+    }
   }
 }

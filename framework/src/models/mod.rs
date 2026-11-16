@@ -45,6 +45,12 @@ pub use routes::{RouteInfo, RouteKind, mount_all, route_table};
 /// - `user`: `{ "id", "role", "is_admin", "can_read_users",
 ///   "can_admin_settings" }` when signed in (absent otherwise).
 ///
+/// With tenancy, a tenant's pages also get `tenant: { "name", "slug" }` and
+/// `portal_url` (switching tenants, the account), and `can_admin_settings`
+/// is always false there (admin settings belong to the platform operator).
+/// The portal's pages get no model entries, `portal: true`, and `user` from
+/// the portal account.
+///
 /// Only the token is checked here (no database round trip) — it decides
 /// what links to show, never what a request may do; every generated
 /// endpoint re-checks permissions itself.
@@ -52,6 +58,11 @@ pub fn inject_nav<R: crate::structs::Role>(
     req: &actix_web::HttpRequest,
     value: &mut serde_json::Value,
 ) {
+    let site = crate::tenancy::site(req);
+    if let Some(crate::tenancy::Site::Portal(_)) = site {
+        portal_nav(req, value);
+        return;
+    }
     let claims = crate::auth::read_jwt::<R>(req).ok();
     let user = claims.as_ref().map(CurrentUser::from_claims);
     let nav = nav_entries(value.get("t"), user.as_ref());
@@ -72,7 +83,44 @@ pub fn inject_nav<R: crate::structs::Role>(
                 "role": claims.role.as_str(),
                 "is_admin": claims.role.is_admin(),
                 "can_read_users": claims.role.has_permission("users.read"),
-                "can_admin_settings": claims.role.has_permission(crate::settings::READ_PERMISSION),
+                "can_admin_settings": site.is_none()
+                    && claims.role.has_permission(crate::settings::READ_PERMISSION),
+            }),
+        );
+    }
+    if let Some(crate::tenancy::Site::Tenant(tenant)) = site {
+        obj.insert(
+            "tenant".to_string(),
+            serde_json::json!({ "name": tenant.name, "slug": tenant.slug }),
+        );
+        obj.insert(
+            "portal_url".to_string(),
+            serde_json::json!(tenant.portal_url),
+        );
+    }
+}
+
+/// The portal's sidebar context: no model entries (the portal serves none),
+/// the account as `user`.
+fn portal_nav(req: &actix_web::HttpRequest, value: &mut serde_json::Value) {
+    use crate::structs::{DefaultRole, Role as _};
+    let claims = crate::auth::read_jwt::<DefaultRole>(req).ok();
+    let Some(obj) = value.as_object_mut() else {
+        return;
+    };
+    obj.insert("nav".to_string(), serde_json::json!([]));
+    obj.insert("nav_groups".to_string(), serde_json::json!([]));
+    obj.insert("portal".to_string(), serde_json::json!(true));
+    if let Some(claims) = claims {
+        let operator = claims.role.is_admin();
+        obj.insert(
+            "user".to_string(),
+            serde_json::json!({
+                "id": claims.sub,
+                "role": claims.role.as_str(),
+                "is_admin": operator,
+                "can_read_users": operator,
+                "can_admin_settings": operator,
             }),
         );
     }

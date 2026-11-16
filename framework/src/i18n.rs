@@ -100,13 +100,26 @@ pub fn build_locales(
     module_dirs: &[&Dir],
     app_dir: Option<&Dir>,
 ) -> HashMap<String, serde_json::Value> {
+    build_locales_with(module_dirs, app_dir, false)
+}
+
+/// [`build_locales`], keeping the framework's `tenancy` texts when
+/// `tenancy` is on. They are dropped otherwise, so an app without tenancy
+/// doesn't ship them in every page's `t`.
+pub(crate) fn build_locales_with(
+    module_dirs: &[&Dir],
+    app_dir: Option<&Dir>,
+    tenancy: bool,
+) -> HashMap<String, serde_json::Value> {
     let mut locales: HashMap<String, serde_json::Value> = FRAMEWORK_LOCALES
         .iter()
         .map(|(lang, raw)| {
-            (
-                (*lang).to_string(),
-                serde_json::from_str(raw).expect("framework locale files are valid JSON"),
-            )
+            let mut value: serde_json::Value =
+                serde_json::from_str(raw).expect("framework locale files are valid JSON");
+            if !tenancy && let Some(obj) = value.as_object_mut() {
+                obj.remove("tenancy");
+            }
+            ((*lang).to_string(), value)
         })
         .collect();
 

@@ -1,5 +1,9 @@
 pub use crate::{
-    AppData, Env, FrameworkApp, RenderError, RenderTplExt,
+    AppData,
+    Env,
+    FrameworkApp,
+    RenderError,
+    RenderTplExt,
     // `*_async` in handlers and other async code (Argon2 on the blocking
     // pool); the plain pair only in synchronous code — see `auth`.
     auth::{
@@ -12,6 +16,7 @@ pub use crate::{
     mail::{MailAttachment, send_mail, send_mail_with_attachments},
     rate_limiter::{auth_rate_limiter, custom_rate_limiter, general_rate_limiter},
     structs::{DefaultRole, Role, User},
+    tenancy::{RequestDb, Tenancy},
     themes::{Theme, ThemeManifest, ThemeSet},
     uploads::{UploadError, delete_upload, save_upload},
 };

@@ -692,6 +692,8 @@ impl RootSpanBuilder for FseRootSpan {
             // ── Correlation ──
             request_id = %request_id,
             trace_id = Empty,
+            // The tenant's slug, with tenancy (see `tenancy::host`).
+            tenant = Empty,
             // ── Read by tracing-opentelemetry, ignored otherwise ──
             otel.name = Empty,
             otel.kind = "server",

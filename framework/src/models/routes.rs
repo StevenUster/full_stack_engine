@@ -32,6 +32,7 @@ use super::{
 use crate::auth::AuthUser;
 use crate::error::{AppError, AppResult};
 use crate::structs::Role;
+use crate::tenancy::RequestDb as _;
 use crate::{AppData, RenderTplExt};
 
 const DEFAULT_PER_PAGE: i64 = 20;
@@ -462,7 +463,7 @@ async fn enter<R: Role>(
         user.require_permission(&parent_meta.read_permission())?;
         let view = parent_meta
             .resource
-            .get(&data.db, Access::user(&current), pid)
+            .get(&req.db(), Access::user(&current), pid)
             .await?
             .ok_or_else(|| not_found(parent_meta))?;
         let mut row = view.row;
@@ -497,11 +498,11 @@ async fn list_page<R: Role>(
 ) -> AppResult {
     let cx = enter(meta, &data, &req, &user, false).await?;
     let q = list_query(meta, &query);
-    let mut result = meta.resource.list(&data.db, cx.access(), &q).await?;
+    let mut result = meta.resource.list(&req.db(), cx.access(), &q).await?;
     prepare_rows(meta, &data, &req, &mut result.rows).await?;
     let can_create = cx.can_write
         && !meta.ui.no_create
-        && meta.resource.can_create(&data.db, cx.access()).await?;
+        && meta.resource.can_create(&req.db(), cx.access()).await?;
     let mut ctx = list_context(meta, &cx.base_path, &q, &result, cx.can_write);
     ctx["can_create"] = json!(can_create);
     ctx["parent"] = cx.parent.clone();
@@ -516,7 +517,7 @@ async fn create_form<R: Role>(
     user: AuthUser<R>,
 ) -> AppResult {
     let cx = enter(meta, &data, &req, &user, true).await?;
-    if !meta.resource.can_create(&data.db, cx.access()).await? {
+    if !meta.resource.can_create(&req.db(), cx.access()).await? {
         return Err(AppError::NoAuth);
     }
     render_form(
@@ -539,7 +540,7 @@ async fn create_submit<R: Role>(
     form: web::Form<FormData>,
 ) -> AppResult {
     let cx = enter(meta, &data, &req, &user, true).await?;
-    match meta.resource.create(&data.db, cx.access(), &form).await? {
+    match meta.resource.create(&req.db(), cx.access(), &form).await? {
         Ok(id) => {
             let target = back_or(&form, &cx.base_path, format!("{}/{id}", cx.base_path));
             Ok(redirect(&format!("{}{target}", data.lang_prefix(&req))))
@@ -561,7 +562,7 @@ async fn edit_form<R: Role>(
     let id = required_id(&req, "id")?;
     let view = meta
         .resource
-        .get(&data.db, cx.access(), id)
+        .get(&req.db(), cx.access(), id)
         .await?
         .ok_or_else(|| not_found(meta))?;
     let mut row = view.row;
@@ -589,7 +590,7 @@ async fn update_submit<R: Role>(
     let id = required_id(&req, "id")?;
     match meta
         .resource
-        .update(&data.db, cx.access(), id, &form)
+        .update(&req.db(), cx.access(), id, &form)
         .await?
     {
         Ok(()) => {
@@ -601,7 +602,7 @@ async fn update_submit<R: Role>(
             row["id"] = json!(id);
             // The update got past can_edit, so the form stays editable;
             // delete and actions are re-asked of the row as stored.
-            let view = meta.resource.get(&data.db, cx.access(), id).await?;
+            let view = meta.resource.get(&req.db(), cx.access(), id).await?;
             let mode = FormMode::Edit {
                 can_edit: true,
                 can_delete: !meta.ui.no_delete && view.as_ref().is_some_and(|v| v.can_delete),
@@ -620,7 +621,7 @@ async fn delete_row<R: Role>(
 ) -> AppResult {
     let cx = enter(meta, &data, &req, &user, true).await?;
     let id = required_id(&req, "id")?;
-    meta.resource.delete(&data.db, cx.access(), id).await?;
+    meta.resource.delete(&req.db(), cx.access(), id).await?;
     Ok(HttpResponse::Ok().json(json!({ "ok": true })))
 }
 
@@ -635,7 +636,7 @@ async fn delete_form<R: Role>(
 ) -> AppResult {
     let cx = enter(meta, &data, &req, &user, true).await?;
     let id = required_id(&req, "id")?;
-    meta.resource.delete(&data.db, cx.access(), id).await?;
+    meta.resource.delete(&req.db(), cx.access(), id).await?;
     let target = back_or(&form, &cx.base_path, cx.base_path.clone());
     Ok(see_other(&format!("{}{target}", data.lang_prefix(&req))))
 }
@@ -653,11 +654,11 @@ async fn run_action<R: Role>(
     let id = required_id(&req, "id")?;
     let action = req.match_info().get("action").unwrap_or_default();
     meta.resource
-        .act(&data.db, cx.access(), id, action, &form)
+        .act(&req.db(), cx.access(), id, action, &form)
         .await?;
     let still_visible = meta
         .resource
-        .get(&data.db, cx.access(), id)
+        .get(&req.db(), cx.access(), id)
         .await?
         .is_some();
     let default = if still_visible {
@@ -676,7 +677,7 @@ async fn public_list(
     query: Query,
 ) -> AppResult {
     let q = list_query(meta, &query);
-    let mut result = meta.resource.list(&data.db, Access::PUBLIC, &q).await?;
+    let mut result = meta.resource.list(&req.db(), Access::PUBLIC, &q).await?;
     prepare_rows(meta, &data, &req, &mut result.rows).await?;
     let mut ctx = list_context(meta, &meta.base_path(), &q, &result, false);
     // Anonymous pages get the public slice of the metadata only — never
@@ -694,7 +695,7 @@ async fn public_detail(
     let key = req.match_info().get("key").unwrap_or_default().to_string();
     let mut row = meta
         .resource
-        .get_by_public(&data.db, &key)
+        .get_by_public(&req.db(), &key)
         .await?
         .ok_or_else(|| not_found(meta))?;
     prepare_rows(meta, &data, &req, std::slice::from_mut(&mut row)).await?;
@@ -719,7 +720,7 @@ async fn api_list(
         user,
         parent_id: None,
     };
-    let mut result = meta.resource.list(&data.db, access, &q).await?;
+    let mut result = meta.resource.list(&req.db(), access, &q).await?;
     prepare_rows(meta, &data, &req, &mut result.rows).await?;
     Ok(api_list_response(&result))
 }
@@ -732,7 +733,7 @@ async fn api_detail_public(
     let key = req.match_info().get("key").unwrap_or_default().to_string();
     let mut row = meta
         .resource
-        .get_by_public(&data.db, &key)
+        .get_by_public(&req.db(), &key)
         .await?
         .ok_or_else(|| not_found(meta))?;
     prepare_rows(meta, &data, &req, std::slice::from_mut(&mut row)).await?;
@@ -750,7 +751,7 @@ async fn api_detail<R: Role>(
     let id = required_id(&req, "id")?;
     let mut row = meta
         .resource
-        .get(&data.db, Access::user(&current), id)
+        .get(&req.db(), Access::user(&current), id)
         .await?
         .ok_or_else(|| not_found(meta))?
         .row;
@@ -776,7 +777,7 @@ async fn enter_link<R: Role>(
     let owner_id = required_id(req, "id")?;
     let mut row = owner
         .resource
-        .get(&data.db, cx.access(), owner_id)
+        .get(&req.db(), cx.access(), owner_id)
         .await?
         .ok_or_else(|| not_found(owner))?
         .row;
@@ -793,8 +794,8 @@ async fn link_page<R: Role>(
     let (cx, owner_id, owner_row) = enter_link(link, &data, &req, &user, false).await?;
     let owner = link.owner();
     let other = link.other();
-    let ids = link.resource.linked(&data.db, owner_id).await?;
-    let refs = other.resource.refs(&data.db, &ids).await?;
+    let ids = link.resource.linked(&req.db(), owner_id).await?;
+    let refs = other.resource.refs(&req.db(), &ids).await?;
     let mut linked: Vec<Value> = ids
         .iter()
         .filter_map(|id| refs.get(id).map(|r| json!({ "id": id, "title": r.title })))
@@ -841,7 +842,7 @@ async fn link_candidates<R: Role>(
     let other = link.other();
     let linked: std::collections::HashSet<i64> = link
         .resource
-        .linked(&data.db, owner_id)
+        .linked(&req.db(), owner_id)
         .await?
         .into_iter()
         .collect();
@@ -856,7 +857,7 @@ async fn link_candidates<R: Role>(
     };
     let result = other
         .resource
-        .list(&data.db, Access::user(&cx.user), &q)
+        .list(&req.db(), Access::user(&cx.user), &q)
         .await?;
     let rows: Vec<Value> = result
         .rows
@@ -887,11 +888,11 @@ async fn link_add<R: Role>(
         .ok_or_else(|| AppError::BadRequest("id is required".into()))?;
     // Only rows the user can see can be linked — same rule as a foreign-key
     // form field.
-    if !super::ref_visible(&data.db, &cx.user, link.ui.other, other_id).await? {
+    if !super::ref_visible(&req.db(), &cx.user, link.ui.other, other_id).await? {
         return Err(not_found(link.other()));
     }
     link.resource
-        .add(&data.db, &cx.user, owner_id, other_id)
+        .add(&req.db(), &cx.user, owner_id, other_id)
         .await?;
     Ok(see_other(&format!(
         "{}{}/{owner_id}/{}",
@@ -911,7 +912,7 @@ async fn link_remove<R: Role>(
     let other_id = required_id(&req, "other_id")?;
     if link
         .resource
-        .remove(&data.db, &cx.user, owner_id, other_id)
+        .remove(&req.db(), &cx.user, owner_id, other_id)
         .await?
     {
         Ok(HttpResponse::Ok().json(json!({ "ok": true })))
@@ -956,10 +957,10 @@ async fn render_form(
     };
     let mut meta_ctx = meta_context(meta, &cx.base_path, can_edit);
     if can_edit {
-        add_relation_options(meta, data, &cx.user, &mut meta_ctx).await?;
+        add_relation_options(meta, &req.db(), &cx.user, &mut meta_ctx).await?;
     }
     let related = match row["id"].as_i64() {
-        Some(id) if !is_new => related_panels(meta, data, &cx.user, id).await?,
+        Some(id) if !is_new => related_panels(meta, &req.db(), &cx.user, id).await?,
         _ => Vec::new(),
     };
     let ctx = json!({
@@ -994,7 +995,7 @@ const PANEL_ROWS: i64 = 10;
 /// through several columns, to tell its panels apart.
 async fn related_panels(
     meta: &'static ModelMeta,
-    data: &AppData,
+    db: &super::Db,
     user: &CurrentUser,
     id: i64,
 ) -> AppResult<Vec<Value>> {
@@ -1024,10 +1025,7 @@ async fn related_panels(
                 per_page: PANEL_ROWS,
                 ..ListQuery::default()
             };
-            let result = other
-                .resource
-                .list(&data.db, Access::user(user), &q)
-                .await?;
+            let result = other.resource.list(db, Access::user(user), &q).await?;
             if result.total == 0 {
                 continue;
             }
@@ -1053,7 +1051,7 @@ async fn related_panels(
 /// options stay `null`, and a submitted id is rejected anyway.
 async fn add_relation_options(
     meta: &'static ModelMeta,
-    data: &AppData,
+    db: &super::Db,
     user: &CurrentUser,
     meta_ctx: &mut Value,
 ) -> AppResult<()> {
@@ -1080,11 +1078,7 @@ async fn add_relation_options(
             per_page: MAX_OPTIONS,
             ..ListQuery::default()
         };
-        let rows = target
-            .resource
-            .list(&data.db, Access::user(user), &q)
-            .await?
-            .rows;
+        let rows = target.resource.list(db, Access::user(user), &q).await?.rows;
         col["options"] = Value::Array(
             rows.iter()
                 .map(|r| json!({ "id": r["id"], "title": r[target.ui.title_field] }))
@@ -1104,7 +1098,7 @@ async fn prepare_rows(
     req: &HttpRequest,
     rows: &mut [Value],
 ) -> AppResult<()> {
-    embed_relations(meta, data, rows).await?;
+    embed_relations(meta, &req.db(), rows).await?;
     let formatted: Vec<_> = meta
         .ui
         .fields
@@ -1125,7 +1119,7 @@ async fn prepare_rows(
     Ok(())
 }
 
-async fn embed_relations(meta: &ModelMeta, data: &AppData, rows: &mut [Value]) -> AppResult<()> {
+async fn embed_relations(meta: &ModelMeta, db: &super::Db, rows: &mut [Value]) -> AppResult<()> {
     for rel in meta.ui.relations.iter().filter(|r| r.show) {
         let Some(target) = model_by_struct(rel.target) else {
             continue;
@@ -1133,7 +1127,7 @@ async fn embed_relations(meta: &ModelMeta, data: &AppData, rows: &mut [Value]) -
         let mut ids: Vec<i64> = rows.iter().filter_map(|r| r[rel.column].as_i64()).collect();
         ids.sort_unstable();
         ids.dedup();
-        let refs = target.resource.refs(&data.db, &ids).await?;
+        let refs = target.resource.refs(db, &ids).await?;
 
         // One level deeper: `show(event)` on `run` embeds `run.event`.
         let mut deeper: BTreeMap<&str, HashMap<i64, super::Ref>> = BTreeMap::new();
@@ -1155,7 +1149,7 @@ async fn embed_relations(meta: &ModelMeta, data: &AppData, rows: &mut [Value]) -
                 .collect();
             next_ids.sort_unstable();
             next_ids.dedup();
-            deeper.insert(name, next.resource.refs(&data.db, &next_ids).await?);
+            deeper.insert(name, next.resource.refs(db, &next_ids).await?);
         }
 
         for row in rows.iter_mut() {
