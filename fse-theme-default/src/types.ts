@@ -192,4 +192,10 @@ export interface ShellContext {
   /** Present (true) only while maintenance mode is on — on pages an
    * admin sees, and on the login page. */
   maintenance_mode?: boolean;
+  /** With tenancy, on a tenant's pages: which tenant this is. */
+  tenant?: { name: string; slug: string };
+  /** With tenancy, on a tenant's pages: the portal (switch tenant, account). */
+  portal_url?: string;
+  /** With tenancy, on the portal's own pages. */
+  portal?: boolean;
 }

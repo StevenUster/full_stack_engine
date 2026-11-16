@@ -1,0 +1,90 @@
+---
+/**
+ * With tenancy: the portal's home — the account's tenants (each opens that
+ * tenant's own sign-in), its pending invitations, and creating a tenant.
+ */
+import { ssr } from "fse-ssr/ssr";
+import Card from "../components/Card.astro";
+import Header from "../components/Header.astro";
+import Layout from "../layouts/Layout.astro";
+import type { PortalPage } from "../types/pages";
+
+const { t, tenants, invites, can_create, error } = ssr<PortalPage>();
+const errors = t.tenancy.errors as Record<string, string>;
+const roleLabels = t.roles as Record<string, string>;
+---
+
+<Layout title={t.tenancy.chooser.title}>
+  <main class="max-w-2xl mx-auto">
+    <Header>{t.tenancy.chooser.title}</Header>
+
+    {error && (
+      <div class="mb-6 px-4 py-3 rounded-lg bg-red-50 border border-red-200" role="alert">
+        <p class="text-sm font-medium text-red-700">{errors[error] ?? error}</p>
+      </div>
+    )}
+
+    {invites.length > 0 && (
+      <div class="mb-6">
+        <Card>
+          <h2 class="text-base font-semibold text-secondary-900 mb-4">
+            {t.tenancy.chooser.invites_title}
+          </h2>
+          <ul class="divide-y divide-secondary-100">
+            {invites.map((invite) => (
+              <li class="py-3 first:pt-0 last:pb-0 flex flex-wrap items-center justify-between gap-3">
+                <p class="text-sm text-secondary-700">
+                  {t.tenancy.chooser.invited_to}
+                  <span class="font-semibold text-secondary-900">{invite.tenant_name}</span>
+                  {t.tenancy.chooser.as_role}
+                  <span class="font-medium">{roleLabels[invite.role] ?? invite.role}</span>
+                </p>
+                <div class="flex gap-2">
+                  <form action={`/invites/${invite.id}/accept`} method="POST" data-astro-reload>
+                    <button type="submit" class="btn-primary">{t.tenancy.chooser.accept}</button>
+                  </form>
+                  <form action={`/invites/${invite.id}/decline`} method="POST" data-astro-reload>
+                    <button type="submit" class="btn-secondary">{t.tenancy.chooser.decline}</button>
+                  </form>
+                </div>
+              </li>
+            ))}
+          </ul>
+        </Card>
+      </div>
+    )}
+
+    <Card>
+      <p class="text-sm text-secondary-500 mb-4">{t.tenancy.chooser.intro}</p>
+
+      {tenants.length === 0 && (
+        <p class="text-sm text-secondary-700 mb-4">{t.tenancy.chooser.none}</p>
+      )}
+
+      <ul class="space-y-2 mb-6">
+        {tenants.map((tenant) => (
+          <li>
+            <a
+              href={tenant.url}
+              data-astro-reload
+              class="flex items-center justify-between px-4 py-3 rounded-lg border border-secondary-200 hover:border-primary-400 hover:bg-primary-50 transition-colors"
+            >
+              <span>
+                <span class="block text-sm font-semibold text-secondary-900">{tenant.name}</span>
+                <span class="block text-xs text-secondary-500">{tenant.slug}</span>
+              </span>
+              <span class="text-sm font-medium text-primary-600">{t.tenancy.chooser.open}</span>
+            </a>
+          </li>
+        ))}
+      </ul>
+
+      {can_create && (
+        <a href="/tenants/new" class="btn-primary">{t.tenancy.chooser.create}</a>
+      )}
+      {!can_create && (
+        <p class="text-sm text-secondary-500">{t.tenancy.chooser.limit}</p>
+      )}
+    </Card>
+  </main>
+</Layout>

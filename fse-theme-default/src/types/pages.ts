@@ -34,6 +34,39 @@ export interface UsersPage {
   total_pages: number;
   total_count: number;
   per_page: number;
+  /** With tenancy: the member may invite (holds `users.write`). */
+  can_invite?: boolean;
+  /** With tenancy: the roles the member may hand out. */
+  invite_roles?: Role[];
+  /** With tenancy: invitations not yet accepted. */
+  invites?: PendingInvite[];
+  /** With tenancy: the outcome of an invitation, as a finished sentence. */
+  invite_success?: string | null;
+  invite_error?: string | null;
+}
+
+export interface PendingInvite {
+  id: number;
+  email: string;
+  role: string;
+  expires_at: string;
+}
+
+/** `portal` — with tenancy, the account's tenants and invitations. */
+export interface PortalPage {
+  tenants: { name: string; slug: string; url: string }[];
+  invites: { id: number; tenant_name: string; role: string }[];
+  can_create: boolean;
+  error?: string | null;
+}
+
+/** `portal/new-tenant` — with tenancy, signing up a tenant. */
+export interface NewTenantPage {
+  name?: string;
+  slug?: string;
+  error?: string;
+  /** `DOMAIN`: the new tenant's address is `<slug>.<domain>`. */
+  domain: string;
 }
 
 export interface UserPage {

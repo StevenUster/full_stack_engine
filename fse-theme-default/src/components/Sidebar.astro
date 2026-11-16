@@ -14,7 +14,7 @@ import NavLink from "./NavLink.astro";
 import SidebarLinks from "./SidebarLinks.astro";
 import type { ShellContext } from "../types";
 
-const { t, nav_groups, user, lang_prefix } = ssr<ShellContext>();
+const { t, nav_groups, user, lang_prefix, tenant, portal_url } = ssr<ShellContext>();
 ---
 
 <div
@@ -65,6 +65,15 @@ const { t, nav_groups, user, lang_prefix } = ssr<ShellContext>();
   </div>
 
   <nav aria-label="Main" class="flex-1 overflow-y-auto px-3 py-3 space-y-0.5">
+    {tenant && (
+      <div class="sidebar-label px-3 pb-3 mb-1 border-b border-secondary-100">
+        <p class="text-xs font-semibold uppercase tracking-wide text-secondary-400 truncate">
+          {t.tenancy.nav.tenants ?? "Tenant"}
+        </p>
+        <p class="text-sm font-semibold text-secondary-900 truncate">{tenant.name}</p>
+      </div>
+    )}
+
     <NavLink href={`${lang_prefix}/`} label={t.nav.home ?? "Home"}>
       <svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
         <path d="M3 10.5 12 3l9 7.5V20a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z"></path>
@@ -120,6 +129,14 @@ const { t, nav_groups, user, lang_prefix } = ssr<ShellContext>();
       <NavLink href={`${lang_prefix}/admin/settings`} label={t.nav.admin_settings ?? "Admin settings"}>
         <svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
           <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path>
+        </svg>
+      </NavLink>
+    )}
+
+    {portal_url && (
+      <NavLink href={`${portal_url}/`} label={t.tenancy.nav.switch ?? "Switch tenant"}>
+        <svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M7 16 3 12l4-4"></path><path d="M3 12h13"></path><path d="m17 8 4 4-4 4"></path><path d="M21 12H8"></path>
         </svg>
       </NavLink>
     )}
