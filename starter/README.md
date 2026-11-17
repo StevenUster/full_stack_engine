@@ -78,18 +78,9 @@ OTEL_EXPORTER_OTLP_HEADERS=authorization=Bearer%20<OTLP_TOKEN>
 
 ### Hot Reloading (Dev Mode)
 
-**Prerequisites:**
-
-- [Bun](https://bun.sh/) - JavaScript runtime for the Astro frontend
-- `cargo-watch` - For Rust auto-reloading
-
-Install the required tools:
-
-```bash
-curl -fsSL https://bun.sh/install | bash
-
-cargo install cargo-watch
-```
+**Prerequisite:** [Bun](https://bun.sh/), the JavaScript runtime for the
+Astro frontend (`curl -fsSL https://bun.sh/install | bash`). The backend's
+hot reload is built into the framework — no `cargo-watch` needed.
 
 Make sure your `.env` file has:
 
@@ -97,7 +88,7 @@ Make sure your `.env` file has:
 ENV=dev
 ```
 
-Then run the development server (starts both the Rust backend and the active theme's Astro dev server; builds every theme in `themes/` once if it has never been built):
+Then run the development server (starts both the Rust backend and the active theme's Astro dev server; builds every theme in `themes/` once if it has never been built). The backend is rebuilt and restarted whenever `src/`, `migrations/`, `locales/`, `modules/`, `.sqlx/`, `Cargo.toml`, `fse.toml` or `.env` change; a failed build leaves the last good one running:
 
 ```bash
 cargo run --bin dev
@@ -108,8 +99,8 @@ Press Ctrl+C to stop both servers
 Alternatively, run them separately in two terminals:
 
 ```bash
-# Terminal 1: Rust backend with hot reload
-cargo watch -x run
+# Terminal 1: Rust backend (restart it yourself after a change)
+cargo run
 
 # Terminal 2: the active theme's dev server
 cd themes/starter

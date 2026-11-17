@@ -19,12 +19,21 @@
 //! binary embeds every one of them, so every npm theme is installed and
 //! built once if it never was; only the active theme's dev server runs.
 //!
-//! Requires `bun` and `cargo-watch` (`cargo install cargo-watch`) on `PATH`.
+//! The backend's hot reload is built in: the app's own sources (`src/`,
+//! `migrations/`, `locales/`, `modules/`, `.sqlx/`, `Cargo.toml`/`.lock`,
+//! `fse.toml`, `.env`) are checked twice a second, and a change rebuilds the
+//! binary and restarts it — the running server keeps serving until the new
+//! build succeeds. Only those paths are read, so a many-gigabyte `target/`
+//! or `node_modules/` costs nothing (`cargo watch`, used before, walked the
+//! whole tree first and could take minutes to start).
+//!
+//! Requires `bun` on `PATH` for themes.
 
-use std::collections::HashSet;
-use std::io;
+use std::collections::{BTreeMap, HashSet};
+use std::io::{self, BufRead as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::time::{Duration, SystemTime};
 
 /// How the dev runner starts the two halves of the app. [`Default`] reads
 /// the layout from `fse.toml` (`[themes] dir`, default `themes`); override a
@@ -61,7 +70,7 @@ impl Default for DevServer {
 ///
 /// # Errors
 ///
-/// Returns an error if `bun`/`cargo watch` cannot be started, if a theme's
+/// Returns an error if `bun`/`cargo` cannot be started, if a theme's
 /// install or build fails, if the active theme can't be told, or if `ENV` is
 /// not `dev`.
 pub fn run(bin: &str) -> io::Result<()> {
@@ -144,36 +153,177 @@ impl DevServer {
         }
 
         println!("🦀 Starting the backend with hot reload...");
-        let mut backend = Command::new("cargo")
-            .args([
-                "watch",
-                "-i",
-                &format!("{}/", self.themes_dir.trim_end_matches('/')),
-                "-x",
-                &format!("run --bin {}", self.bin),
-            ])
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::inherit())
-            .spawn()?;
-
+        // Ctrl-C reaches the whole foreground process group — the backend
+        // and the theme server stop with it.
         ctrlc::set_handler(|| {
             println!("\n🛑 Stopping development servers...");
             std::process::exit(0);
         })
         .expect("Error setting Ctrl-C handler");
 
-        let backend_status = backend.wait()?;
-
+        // Returns only when cargo can't be run at all.
+        let result = serve_with_reload(&self.bin);
         if let Some(mut theme_child) = theme_child {
             theme_child.kill()?;
             theme_child.wait()?;
         }
-
-        if !backend_status.success() {
-            std::process::exit(backend_status.code().unwrap_or(1));
-        }
-        Ok(())
+        result
     }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Backend hot reload
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// How often the sources are checked.
+const POLL: Duration = Duration::from_millis(500);
+/// How long the sources must stay unchanged after a change before the
+/// rebuild starts: an editor saving several files, or `fse migrate` writing
+/// a migration and the query cache, is one rebuild, not five.
+const SETTLE: Duration = Duration::from_millis(300);
+/// What the backend is built and booted from, relative to the manifest
+/// directory. Themes are not here — their dev server reloads them.
+const WATCHED: &[&str] = &[
+    "src",
+    "migrations",
+    "locales",
+    "modules",
+    ".sqlx",
+    "build.rs",
+    "Cargo.toml",
+    "Cargo.lock",
+    "fse.toml",
+    ".env",
+];
+/// Folders never looked into, wherever they appear (a local module's own
+/// build output or theme dependencies).
+const SKIPPED_DIRS: &[&str] = &["target", "node_modules", "dist", ".astro", ".git"];
+
+/// Every watched file with its modification time and size.
+type Snapshot = BTreeMap<PathBuf, (Option<SystemTime>, u64)>;
+
+fn snapshot(roots: &[&str]) -> Snapshot {
+    let mut out = Snapshot::new();
+    for root in roots {
+        collect(Path::new(root), &mut out);
+    }
+    out
+}
+
+fn collect(path: &Path, out: &mut Snapshot) {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return;
+    };
+    if meta.is_dir() {
+        let skipped = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| SKIPPED_DIRS.contains(&n));
+        if skipped {
+            return;
+        }
+        if let Ok(entries) = std::fs::read_dir(path) {
+            for entry in entries.flatten() {
+                collect(&entry.path(), out);
+            }
+        }
+    } else {
+        out.insert(path.to_path_buf(), (meta.modified().ok(), meta.len()));
+    }
+}
+
+/// Builds and runs the app's binary, and on every change of its sources
+/// builds it again and — only when that build succeeds — replaces the
+/// running server. A failed build leaves the last good one serving.
+fn serve_with_reload(bin: &str) -> io::Result<()> {
+    // Taken before the build: a file saved while it compiles still counts.
+    let mut seen = snapshot(WATCHED);
+    let mut server: Option<Child> = None;
+    loop {
+        match build(bin)? {
+            Some(executable) => {
+                if let Some(mut old) = server.take() {
+                    // Frees the port for the new one; nothing to shut down
+                    // gracefully in development.
+                    let _ = old.kill();
+                    let _ = old.wait();
+                }
+                server = Some(Command::new(&executable).stdin(Stdio::null()).spawn()?);
+            }
+            None if server.is_some() => {
+                println!("❌ The build failed — the last good build keeps running. Fix it and save.");
+            }
+            None => println!("❌ The build failed. Fix it and save."),
+        }
+        seen = wait_for_change(&seen, &mut server)?;
+        println!("🔄 Changes found — rebuilding...");
+    }
+}
+
+/// Blocks until the sources differ from `seen` and have settled; returns
+/// the new snapshot. Notices a backend that exited on its own.
+fn wait_for_change(seen: &Snapshot, server: &mut Option<Child>) -> io::Result<Snapshot> {
+    loop {
+        std::thread::sleep(POLL);
+        if let Some(child) = server.as_mut()
+            && let Some(status) = child.try_wait()?
+        {
+            println!("⚠️  The backend exited ({status}) — save a change to start it again.");
+            *server = None;
+        }
+        let mut now = snapshot(WATCHED);
+        if now == *seen {
+            continue;
+        }
+        loop {
+            std::thread::sleep(SETTLE);
+            let again = snapshot(WATCHED);
+            if again == now {
+                return Ok(now);
+            }
+            now = again;
+        }
+    }
+}
+
+/// `cargo build --bin <bin>` with the compiler's output shown as usual;
+/// the binary's path when the build succeeded. The path comes from cargo's
+/// own report, so `CARGO_TARGET_DIR` and profiles are respected.
+fn build(bin: &str) -> io::Result<Option<PathBuf>> {
+    let mut child = Command::new("cargo")
+        .args([
+            "build",
+            "--bin",
+            bin,
+            "--message-format=json-render-diagnostics",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()?;
+    let mut executable = None;
+    if let Some(stdout) = child.stdout.take() {
+        for line in io::BufReader::new(stdout).lines() {
+            if let Some(path) = artifact_executable(&line?, bin) {
+                executable = Some(path);
+            }
+        }
+    }
+    let built = child.wait()?.success();
+    Ok(executable.filter(|_| built))
+}
+
+/// The executable named by a cargo `compiler-artifact` message for `bin`.
+fn artifact_executable(line: &str, bin: &str) -> Option<PathBuf> {
+    let message: serde_json::Value = serde_json::from_str(line).ok()?;
+    let is_bin = message["reason"] == "compiler-artifact"
+        && message["target"]["name"] == bin
+        && message["target"]["kind"]
+            .as_array()
+            .is_some_and(|kinds| kinds.iter().any(|k| k == "bin"));
+    if !is_bin {
+        return None;
+    }
+    message["executable"].as_str().map(PathBuf::from)
 }
 
 /// `[themes]` of `./fse.toml`, if there is one.
@@ -433,6 +583,42 @@ mod tests {
         assert_eq!(active_theme(&[], None).unwrap(), None);
         let two = [theme("a", None), theme("b", None)];
         assert!(active_theme(&two, None).is_err());
+    }
+
+    #[test]
+    fn the_binary_comes_from_cargos_artifact_message() {
+        let artifact = r#"{"reason":"compiler-artifact","target":{"kind":["bin"],"name":"my-app"},"executable":"/x/target/debug/my-app"}"#;
+        assert_eq!(
+            artifact_executable(artifact, "my-app"),
+            Some(PathBuf::from("/x/target/debug/my-app"))
+        );
+        // The library of the same crate, another binary, other messages.
+        let lib = r#"{"reason":"compiler-artifact","target":{"kind":["lib"],"name":"my-app"},"executable":null}"#;
+        let dev = r#"{"reason":"compiler-artifact","target":{"kind":["bin"],"name":"dev"},"executable":"/x/dev"}"#;
+        for other in [lib, dev, r#"{"reason":"build-finished","success":true}"#, "not json"] {
+            assert_eq!(artifact_executable(other, "my-app"), None, "{other}");
+        }
+    }
+
+    #[test]
+    fn the_watcher_sees_changes_and_skips_build_output() {
+        let dir = std::env::temp_dir().join(format!("fse-dev-watch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src/target")).unwrap();
+        std::fs::create_dir_all(dir.join("src/node_modules")).unwrap();
+        std::fs::write(dir.join("src/main.rs"), "fn main() {}").unwrap();
+        std::fs::write(dir.join("src/target/x"), "build output").unwrap();
+        std::fs::write(dir.join("src/node_modules/y"), "dependency").unwrap();
+        let root = dir.join("src");
+        let roots = [root.to_str().unwrap()];
+
+        let before = snapshot(&roots);
+        assert_eq!(before.len(), 1, "{before:?}");
+        std::fs::write(dir.join("src/target/x"), "more build output").unwrap();
+        assert_eq!(snapshot(&roots), before);
+        std::fs::write(dir.join("src/lib.rs"), "").unwrap();
+        assert_ne!(snapshot(&roots), before);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
