@@ -4,7 +4,14 @@ import Input from "../components/Input.astro";
 import Logo from "../components/Logo.astro";
 import Layout from "../layouts/Layout.astro";
 
-const { t, error } = ssr<{ error?: string }>();
+// After a refused submit the server sends back what was entered (never
+// the passwords), so only what was wrong needs typing again.
+const { t, error, first_name, last_name, email } = ssr<{
+  error?: string;
+  first_name?: string;
+  last_name?: string;
+  email?: string;
+}>();
 const errors = t.errors as Record<string, string>;
 ---
 
@@ -29,12 +36,24 @@ const errors = t.errors as Record<string, string>;
         <form id="login-form" action="/register" method="POST" data-astro-reload>
           <div class="px-6 py-4 flex flex-col gap-4">
             <div class="grid grid-cols-2 gap-4">
-              <Input id="first_name" type="text" placeholder={t.register.first_name} required={true} />
-              <Input id="last_name" type="text" placeholder={t.register.last_name} required={true} />
+              <Input id="first_name" type="text" placeholder={t.register.first_name} value={first_name ?? ""} required={true} />
+              <Input id="last_name" type="text" placeholder={t.register.last_name} value={last_name ?? ""} required={true} />
             </div>
-            <Input id="email" type="email" placeholder={t.register.email} required={true} />
-            <Input id="password" type="password" placeholder={t.register.password} required={true} />
-            <Input id="repeat_password" type="password" placeholder={t.register.repeat_password} required={true} />
+            <Input id="email" type="email" placeholder={t.register.email} value={email ?? ""} required={true} />
+            <div>
+              <Input id="password" type="password" placeholder={t.register.password} required={true} />
+              <!-- Shown while typing (see the script); the same texts the
+                   server answers with, so both checks read alike. -->
+              <p id="password-hint" class="mt-1.5 text-xs text-red-600" aria-live="polite" hidden>
+                {errors.password_too_short}
+              </p>
+            </div>
+            <div>
+              <Input id="repeat_password" type="password" placeholder={t.register.repeat_password} required={true} />
+              <p id="repeat-hint" class="mt-1.5 text-xs text-red-600" aria-live="polite" hidden>
+                {errors.passwords_mismatch}
+              </p>
+            </div>
           </div>
 
           <div class="px-6 pb-5 pt-1">
@@ -69,29 +88,39 @@ const errors = t.errors as Record<string, string>;
   </main>
 
   <script>
-    import { pageProps } from "fse-ssr/client";
+    /** The server's minimum (`RegisterForm`): characters, not bytes. */
+    const MIN_PASSWORD_LENGTH = 8;
 
+    /**
+     * Checks the passwords as they are typed: too short, and a repetition
+     * that went wrong — but not one still being typed correctly. Submitting
+     * waits until both are fine; the server checks the same again.
+     */
     function setupRegisterForm() {
-      const form = document.getElementById("login-form") as HTMLFormElement;
-      const password = document.getElementById("password") as HTMLInputElement;
-      const repeatPassword = document.getElementById("repeat_password") as HTMLInputElement;
-      const submitBtn = document.getElementById("submit-btn") as HTMLButtonElement;
+      const password = document.getElementById("password") as HTMLInputElement | null;
+      const repeat = document.getElementById("repeat_password") as HTMLInputElement | null;
+      const tooShort = document.getElementById("password-hint");
+      const mismatch = document.getElementById("repeat-hint");
+      const submit = document.getElementById("submit-btn") as HTMLButtonElement | null;
+      if (!password || !repeat || !tooShort || !mismatch || !submit) return;
 
-      if (form && password && repeatPassword && submitBtn) {
-        form.addEventListener("submit", (e) => {
-          if (password.value !== repeatPassword.value) {
-            e.preventDefault();
-            const { t } = pageProps<{ t: { register: { passwords_mismatch?: string } } }>();
-            alert(t.register.passwords_mismatch ?? "Passwords do not match");
-          }
-        });
-
-        function checkPasswords() {
-          submitBtn.disabled = password.value !== repeatPassword.value;
-        }
-        password.addEventListener("input", checkPasswords);
-        repeatPassword.addEventListener("input", checkPasswords);
-      }
+      const check = () => {
+        const length = Array.from(password.value).length;
+        const short = length > 0 && length < MIN_PASSWORD_LENGTH;
+        const differs =
+          repeat.value.length > 0 &&
+          (repeat.value.length >= password.value.length
+            ? repeat.value !== password.value
+            : !password.value.startsWith(repeat.value));
+        tooShort.hidden = !short;
+        mismatch.hidden = !differs;
+        password.setAttribute("aria-invalid", String(short));
+        repeat.setAttribute("aria-invalid", String(differs));
+        submit.disabled = short || differs;
+      };
+      password.addEventListener("input", check);
+      repeat.addEventListener("input", check);
+      check();
     }
 
     document.addEventListener("astro:page-load", setupRegisterForm);
