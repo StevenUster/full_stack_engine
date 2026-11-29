@@ -9,6 +9,7 @@ expression: "serde_json::to_string_pretty(&props).unwrap()"
     "base_path": "/products",
     "filter_columns": [
       {
+        "create_only": false,
         "display": "status",
         "filter": "exact",
         "filter_params": [
@@ -30,6 +31,7 @@ expression: "serde_json::to_string_pretty(&props).unwrap()"
     ],
     "list_columns": [
       {
+        "create_only": false,
         "display": "name",
         "filter": null,
         "filter_params": [],
@@ -43,6 +45,7 @@ expression: "serde_json::to_string_pretty(&props).unwrap()"
         "widget": "text"
       },
       {
+        "create_only": false,
         "display": "slug",
         "filter": null,
         "filter_params": [],
@@ -56,6 +59,7 @@ expression: "serde_json::to_string_pretty(&props).unwrap()"
         "widget": "text"
       },
       {
+        "create_only": false,
         "display": "price_display",
         "filter": null,
         "filter_params": [],
@@ -69,6 +73,7 @@ expression: "serde_json::to_string_pretty(&props).unwrap()"
         "widget": "number"
       },
       {
+        "create_only": false,
         "display": "status",
         "filter": "exact",
         "filter_params": [
@@ -88,6 +93,7 @@ expression: "serde_json::to_string_pretty(&props).unwrap()"
         "widget": "select"
       },
       {
+        "create_only": false,
         "display": "created_at_display",
         "filter": null,
         "filter_params": [],
@@ -197,6 +203,7 @@ expression: "serde_json::to_string_pretty(&props).unwrap()"
       "not_supported": "This form has no editable fields.",
       "not_unique": "This value is already taken.",
       "required": "This field is required.",
+      "still_referenced": "This entry is still in use elsewhere, so it can't be deleted.",
       "too_large": "Too large.",
       "too_long": "Too long.",
       "too_short": "Too short.",
