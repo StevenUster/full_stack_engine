@@ -38,7 +38,8 @@
     "too_short": "Zu kurz.",
     "too_long": "Zu lang.",
     "too_small": "Zu klein.",
-    "too_large": "Zu groß."
+    "too_large": "Zu groß.",
+    "still_referenced": "Dieser Eintrag wird noch an anderer Stelle verwendet und kann deshalb nicht gelöscht werden."
   },
   "login": {
     "title": "Anmelden",

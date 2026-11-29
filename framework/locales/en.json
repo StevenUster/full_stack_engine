@@ -38,7 +38,8 @@
     "too_short": "Too short.",
     "too_long": "Too long.",
     "too_small": "Too small.",
-    "too_large": "Too large."
+    "too_large": "Too large.",
+    "still_referenced": "This entry is still in use elsewhere, so it can't be deleted."
   },
   "login": {
     "title": "Login",

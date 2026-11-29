@@ -134,6 +134,27 @@ pub trait ModelResource: Send + Sync {
         true
     }
 
+    /// Whether `user`'s grants reach row `id` for writing (`scoped_by`,
+    /// `access_scope`, or a nested model's parent row) — `false` for a row
+    /// that doesn't exist. Models whose rows no grant scopes don't override
+    /// it: every row is writable as far as grants go.
+    fn grant_writable<'a>(
+        &'a self,
+        db: &'a Db,
+        user: &'a CurrentUser,
+        id: i64,
+    ) -> BoxFuture<'a, AppResult<bool>> {
+        let _ = (db, user, id);
+        Box::pin(async { Ok(true) })
+    }
+
+    /// For an `access_scope(within = col)`: the ids of the rows inside the
+    /// scope rows `ids` (whose `col` is one of them).
+    fn ids_within<'a>(&'a self, db: &'a Db, ids: &'a [i64]) -> BoxFuture<'a, AppResult<Vec<i64>>> {
+        let _ = (db, ids);
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
     /// [`ModelHooks::can_create`](super::ModelHooks::can_create) for the
     /// access's user and parent (`false` without a user).
     fn can_create<'a>(&'a self, db: &'a Db, access: Access<'a>) -> BoxFuture<'a, AppResult<bool>>;

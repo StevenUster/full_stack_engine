@@ -771,9 +771,13 @@ pub async fn issue_reset_token(
     Ok(raw)
 }
 
+/// The signed-in user of a request, with the app's role type — a valid,
+/// unrevoked session, or the 401 page. With a grants loader it also carries
+/// the user's grants (see [`crate::grants`]).
 #[derive(Debug)]
 pub struct AuthUser<R: Role> {
     pub claims: Claims<R>,
+    grants: Option<std::sync::Arc<crate::grants::Grants>>,
 }
 
 impl<R: Role> AuthUser<R> {
@@ -788,15 +792,36 @@ impl<R: Role> AuthUser<R> {
         }
     }
 
+    /// Whether the user holds `permission` — through the role, or through a
+    /// grant anywhere. Which rows a grant reaches is a separate question:
+    /// see [`crate::models::CurrentUser::allowed_ids`].
+    #[must_use]
+    pub fn has_permission(&self, permission: &str) -> bool {
+        self.claims.role.has_permission(permission)
+            || self.grants.as_ref().is_some_and(|g| g.has(permission))
+    }
+
     /// # Errors
     ///
-    /// Returns [`crate::error::AppError::NoAuth`] if the user's role lacks
-    /// `permission`.
+    /// Returns [`crate::error::AppError::NoAuth`] if the user lacks
+    /// `permission` ([`AuthUser::has_permission`]).
     pub fn require_permission(&self, permission: &str) -> Result<(), crate::error::AppError> {
-        if self.claims.role.has_permission(permission) {
+        if self.has_permission(permission) {
             Ok(())
         } else {
             Err(crate::error::AppError::NoAuth)
+        }
+    }
+
+    /// The user as model code sees it — with the grants, so `delete_as`,
+    /// `allowed_ids` and hooks called from a handler see what the generated
+    /// routes see.
+    #[must_use]
+    pub fn current(&self) -> crate::models::CurrentUser {
+        let user = crate::models::CurrentUser::from_claims(&self.claims);
+        match &self.grants {
+            Some(grants) => user.with_grants(grants.clone()),
+            None => user,
         }
     }
 }
@@ -812,7 +837,10 @@ impl<R: Role> FromRequest for AuthUser<R> {
                 .map_err(AuthError::from)
                 .map_err(Error::from)?;
             check_session(&req, claims.sub, claims.iat, account).await?;
-            Ok(AuthUser { claims })
+            let grants =
+                crate::grants::for_request(&req, &crate::models::CurrentUser::from_claims(&claims))
+                    .await?;
+            Ok(AuthUser { claims, grants })
         })
     }
 }
@@ -913,7 +941,10 @@ impl FromRequest for crate::models::CurrentUser {
             };
             let (user, iat, account) = read(&req).map_err(AuthError::from).map_err(Error::from)?;
             check_session(&req, user.id(), iat, account).await?;
-            Ok(user)
+            Ok(match crate::grants::for_request(&req, &user).await? {
+                Some(grants) => user.with_grants(grants),
+                None => user,
+            })
         })
     }
 }
@@ -1348,6 +1379,7 @@ mod tests {
                 exp: 0,
                 iat: 0,
             },
+            grants: None,
         };
         let user = AuthUser::<DefaultRole> {
             claims: Claims {
@@ -1356,6 +1388,7 @@ mod tests {
                 exp: 0,
                 iat: 0,
             },
+            grants: None,
         };
 
         assert!(admin.require_admin().is_ok());

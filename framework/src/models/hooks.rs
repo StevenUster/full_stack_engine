@@ -52,12 +52,20 @@ use crate::structs::Role;
 /// ```ignore
 /// if matches!(user.role::<AppRole>(), AppRole::Admin | AppRole::RunnerAdmin) { ... }
 /// ```
+///
+/// With a grants loader (`FrameworkApp::grants`) the user also carries the
+/// permissions their data grants them — see [`crate::grants`]. A user built
+/// with [`CurrentUser::new`] / [`CurrentUser::from_claims`] carries none, so
+/// it is never granted more than its role; the extractors (`CurrentUser`,
+/// `AuthUser::current`) attach them.
 #[derive(Clone)]
 pub struct CurrentUser {
     id: i64,
     role: String,
     is_admin: bool,
+    no_access: bool,
     check: fn(&str, &str) -> bool,
+    grants: Option<std::sync::Arc<crate::grants::Grants>>,
 }
 
 fn check_permission<R: Role>(role: &str, permission: &str) -> bool {
@@ -74,13 +82,75 @@ impl CurrentUser {
             id,
             role: role.as_str().to_string(),
             is_admin: role.is_admin(),
+            no_access: role.is_none(),
             check: check_permission::<R>,
+            grants: None,
         }
     }
 
+    /// The user of a session's claims, with the role's permissions only —
+    /// in a handler prefer `AuthUser::current()`, which adds the grants.
     #[must_use]
     pub fn from_claims<R: Role>(claims: &Claims<R>) -> Self {
         Self::new(claims.sub, &claims.role)
+    }
+
+    /// The same user, also holding `grants`.
+    #[must_use]
+    pub fn with_grants(mut self, grants: std::sync::Arc<crate::grants::Grants>) -> Self {
+        self.grants = Some(grants);
+        self
+    }
+
+    /// The permissions the user's data grants (`None` without a grants
+    /// loader, and for admins and the no-access role, who never load any).
+    #[must_use]
+    pub fn grants(&self) -> Option<&crate::grants::Grants> {
+        self.grants.as_deref()
+    }
+
+    /// Whether the role is the no-access role (`Role::is_none`).
+    pub(crate) fn is_no_access(&self) -> bool {
+        self.no_access
+    }
+
+    /// `Role::has_permission` of the role alone — a permission the role
+    /// holds reaches every row, whatever the grants say.
+    pub(crate) fn role_has(&self, permission: &str) -> bool {
+        (self.check)(&self.role, permission)
+    }
+
+    /// The rows of the access scope `S` where the user holds `permission`:
+    /// `None` = everywhere (an admin, a role that has it, or a grant that
+    /// reaches everywhere), else the ids — empty when nowhere.
+    ///
+    /// Hand-written handlers that read or change scoped rows filter with
+    /// this, since `require_permission` passes when the permission is held
+    /// *anywhere*:
+    ///
+    /// ```ignore
+    /// let user = auth.current();
+    /// let mut query = Invoice::find();
+    /// if let Some(ids) = user.allowed_ids::<LegalEntity>(&req.db(), "invoices.read").await? {
+    ///     query = query.filter(Invoice::LEGAL_ENTITY_ID.in_(ids.iter().copied()));
+    /// }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Database errors from expanding the scope (the rows inside it).
+    pub async fn allowed_ids<S: crate::grants::AccessScope>(
+        &self,
+        db: &Db,
+        permission: &str,
+    ) -> AppResult<Option<std::sync::Arc<[i64]>>> {
+        let meta = super::model(<S as super::Model>::TABLE).ok_or_else(|| {
+            crate::error::AppError::Internal(format!(
+                "`{}` is not a registered #[model]",
+                <S as super::Model>::TABLE
+            ))
+        })?;
+        crate::grants::allowed(db, self, meta, permission).await
     }
 
     /// The user's primary key.
@@ -109,10 +179,13 @@ impl CurrentUser {
         self.is_admin
     }
 
-    /// `Role::has_permission` of the user's role.
+    /// Whether the user holds `permission`: through the role
+    /// (`Role::has_permission`), or through a grant — anywhere. Generated
+    /// routes and the sidebar ask this; which *rows* a grant reaches is
+    /// decided per row (see [`CurrentUser::allowed_ids`]).
     #[must_use]
     pub fn has_permission(&self, permission: &str) -> bool {
-        (self.check)(&self.role, permission)
+        self.role_has(permission) || self.grants.as_ref().is_some_and(|g| g.has(permission))
     }
 }
 
@@ -121,6 +194,7 @@ impl std::fmt::Debug for CurrentUser {
         f.debug_struct("CurrentUser")
             .field("id", &self.id)
             .field("role", &self.role)
+            .field("grants", &self.grants.is_some())
             .finish_non_exhaustive()
     }
 }

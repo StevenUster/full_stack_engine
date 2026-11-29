@@ -52,6 +52,22 @@ pub fn expand(args: TokenStream, item: &syn::ItemStruct) -> syn::Result<TokenStr
     let public_read = opt_str(opts.public_read.as_deref());
     let owner = opt_str(opts.owner.as_deref());
     let parent = opt_str(opts.parent.as_deref());
+    let scoped_by = opt_str(opts.scoped_by.as_deref());
+    let access_scope = match &opts.access_scope {
+        Some(within) => {
+            let within = opt_str(within.as_deref());
+            quote!(::core::option::Option::Some(
+                ::full_stack_engine::models::UiAccessScope { within: #within }
+            ))
+        }
+        None => quote!(::core::option::Option::None),
+    };
+    let access_scope_impl = if opts.access_scope.is_some() {
+        quote!(impl ::full_stack_engine::grants::AccessScope for #ident {})
+    } else {
+        quote!()
+    };
+    let no_grants = opts.no_grants;
     let order_by = match &opts.order_by {
         Some((col, desc)) => quote!(::core::option::Option::Some((#col, #desc))),
         None => quote!(::core::option::Option::None),
@@ -123,6 +139,9 @@ pub fn expand(args: TokenStream, item: &syn::ItemStruct) -> syn::Result<TokenStr
                     title_field: #title_field,
                     owner: #owner,
                     parent: #parent,
+                    scoped_by: #scoped_by,
+                    access_scope: #access_scope,
+                    no_grants: #no_grants,
                     order_by: #order_by,
                     per_page: #per_page,
                     public_order_by: #public_order_by,
@@ -139,6 +158,8 @@ pub fn expand(args: TokenStream, item: &syn::ItemStruct) -> syn::Result<TokenStr
             impl ::full_stack_engine::models::Model for #ident {
                 const TABLE: &'static str = #table_name;
             }
+
+            #access_scope_impl
 
             #resource_impl
 
@@ -228,6 +249,34 @@ pub(crate) struct ModelOpts {
     pub(crate) public_nav: Option<NavOpt>,
     pub(crate) actions: Vec<syn::Ident>,
     pub(crate) link: Option<String>,
+    /// `scoped_by = col` — the access scope each row belongs to.
+    pub(crate) scoped_by: Option<String>,
+    /// `access_scope` (`Some(None)`) / `access_scope(within = col)`.
+    pub(crate) access_scope: Option<Option<String>>,
+    /// `no_grants` — data never grants the model's permissions.
+    pub(crate) no_grants: bool,
+}
+
+impl ModelOpts {
+    /// The scope column: `scoped_by`, or `within` of an access scope.
+    pub(crate) fn scope_column(&self) -> Option<&str> {
+        self.scoped_by
+            .as_deref()
+            .or_else(|| self.access_scope.as_ref().and_then(|s| s.as_deref()))
+    }
+}
+
+/// A scope column (`scoped_by`, `within`) — a NOT NULL foreign key.
+fn scope_column(table: &TableDef, column: &str, what: &str) -> Result<(), String> {
+    let col = fk_column(table, column, what)?;
+    if col.references.is_none() || col.nullable {
+        return Err(format!(
+            "{what} column `{column}` must be a NOT NULL foreign key to a \
+             #[model(access_scope)] struct: \
+             #[orm(references(Company, on_delete = restrict))] pub {column}: i64"
+        ));
+    }
+    Ok(())
 }
 
 /// `nav` / `nav = false` / `nav(order = 2, icon = "heart")`.
@@ -447,6 +496,28 @@ fn model_opts(args: TokenStream, table: &TableDef) -> syn::Result<ModelOpts> {
                     opts.actions.push(ident.clone());
                     Ok(())
                 })?;
+            } else if meta.path.is_ident("scoped_by") {
+                let ident: syn::Ident = meta.value()?.parse()?;
+                let column = ident.to_string();
+                scope_column(table, &column, "scoped_by").map_err(|e| meta.error(e))?;
+                opts.scoped_by = Some(column);
+            } else if meta.path.is_ident("access_scope") {
+                let mut within = None;
+                if meta.input.peek(syn::token::Paren) {
+                    meta.parse_nested_meta(|inner| {
+                        if !inner.path.is_ident("within") {
+                            return Err(inner.error("expected access_scope(within = column)"));
+                        }
+                        let ident: syn::Ident = inner.value()?.parse()?;
+                        let column = ident.to_string();
+                        scope_column(table, &column, "within").map_err(|e| inner.error(e))?;
+                        within = Some(column);
+                        Ok(())
+                    })?;
+                }
+                opts.access_scope = Some(within);
+            } else if meta.path.is_ident("no_grants") {
+                opts.no_grants = true;
             } else if meta.path.is_ident("hooks") {
                 opts.hooks = true;
             } else if meta.path.is_ident("api") {
@@ -463,8 +534,8 @@ fn model_opts(args: TokenStream, table: &TableDef) -> syn::Result<ModelOpts> {
                 return Err(meta.error(
                     "unknown #[model(...)] key; expected permission, path, public_read, api, \
                      disabled, no_create, no_edit, no_delete, title_field, owner, parent, \
-                     order_by, public_order_by, per_page, nav, public_nav, actions(...), link \
-                     or hooks",
+                     order_by, public_order_by, per_page, nav, public_nav, actions(...), link, \
+                     scoped_by, access_scope, access_scope(within = ...), no_grants or hooks",
                 ));
             }
             Ok(())
@@ -476,6 +547,34 @@ fn model_opts(args: TokenStream, table: &TableDef) -> syn::Result<ModelOpts> {
         return Err(syn::Error::new(
             proc_macro2::Span::call_site(),
             "owner and parent cannot be the same column",
+        ));
+    }
+    let scoped = opts.scoped_by.is_some() || opts.access_scope.is_some();
+    if opts.scoped_by.is_some() && opts.access_scope.is_some() {
+        return Err(syn::Error::new(
+            proc_macro2::Span::call_site(),
+            "a model is either an access_scope or scoped_by one — for a scope inside another \
+             use access_scope(within = column)",
+        ));
+    }
+    if scoped && opts.parent.is_some() {
+        return Err(syn::Error::new(
+            proc_macro2::Span::call_site(),
+            "a nested model follows its parent row's scope — drop scoped_by/access_scope",
+        ));
+    }
+    if scoped && opts.no_grants {
+        return Err(syn::Error::new(
+            proc_macro2::Span::call_site(),
+            "a no_grants model is reached by roles in code only — it has no scope for grants; \
+             drop scoped_by/access_scope or no_grants",
+        ));
+    }
+    if opts.link.is_some() && (scoped || opts.no_grants) {
+        return Err(syn::Error::new(
+            proc_macro2::Span::call_site(),
+            "a link table follows its owner row — scoped_by, access_scope and no_grants go on \
+             the owner model",
         ));
     }
     if opts.link.is_some()
@@ -532,6 +631,8 @@ pub(crate) struct FieldUi {
     pub(crate) filter: Option<FilterKind>,
     pub(crate) textarea: bool,
     pub(crate) readonly: bool,
+    /// `create_only` — a form field on create, fixed afterwards.
+    pub(crate) create_only: bool,
     pub(crate) hidden: Option<bool>,
     pub(crate) required: bool,
     pub(crate) private: bool,
@@ -559,6 +660,9 @@ pub(crate) struct ColInfo<'a> {
     pub(crate) is_owner: bool,
     /// The `parent = ...` column.
     pub(crate) is_parent: bool,
+    /// The scope column (`scoped_by`, or `within` of an access scope): a
+    /// value stored in it must lie inside the user's write reach.
+    pub(crate) is_scope_col: bool,
 }
 
 /// Secret-looking column names are hidden from every generated page and
@@ -615,6 +719,17 @@ pub(crate) fn collect_cols<'a>(
         let hidden = ui.hidden.unwrap_or(false) || secret || col.json || col.ty == SqlType::Blob;
         let is_owner = opts.owner.as_deref() == Some(col.name.as_str());
         let is_parent = opts.parent.as_deref() == Some(col.name.as_str());
+        let is_scope_col = opts.scope_column() == Some(col.name.as_str());
+        if ui.create_only && (ui.readonly || hidden || is_owner || is_parent || col.primary_key) {
+            return Err(syn::Error::new(
+                field.span(),
+                format!(
+                    "`{}` is create_only, so it must be a form field when creating — not \
+                     readonly, hidden, the primary key, the owner or the parent column",
+                    col.name
+                ),
+            ));
+        }
         // The owner and parent columns are filled by the framework (from the
         // signed-in user / the URL), never from the submission — a form
         // field for either would let users file rows under someone else.
@@ -635,6 +750,7 @@ pub(crate) fn collect_cols<'a>(
             in_form,
             is_owner,
             is_parent,
+            is_scope_col,
         });
     }
     Ok(out)
@@ -805,6 +921,7 @@ fn ui_field_tokens(c: &ColInfo) -> TokenStream {
         }
     };
     let readonly = c.ui.readonly;
+    let create_only = c.ui.create_only;
     let hidden = c.hidden;
     let private = c.ui.private;
     let required = c.is_required();
@@ -830,6 +947,7 @@ fn ui_field_tokens(c: &ColInfo) -> TokenStream {
             search: #search,
             filter: #filter,
             readonly: #readonly,
+            create_only: #create_only,
             hidden: #hidden,
             private: #private,
             required: #required,
@@ -928,6 +1046,8 @@ fn field_ui(
                 ui.hidden = Some(true);
             } else if meta.path.is_ident("readonly") {
                 ui.readonly = true;
+            } else if meta.path.is_ident("create_only") {
+                ui.create_only = true;
             } else if meta.path.is_ident("private") {
                 ui.private = true;
             } else if meta.path.is_ident("required") {
@@ -1004,7 +1124,8 @@ fn field_ui(
             } else {
                 return Err(meta.error(
                     "unknown #[ui(...)] key; expected list, search, filter, filter = \
-                     exact|contains|range, textarea, hidden, private, readonly, required, email, url, \
+                     exact|contains|range, textarea, hidden, private, readonly, create_only, \
+                     required, email, url, \
                      min = n, max = n, slug_from = column or format = \
                      date|datetime|time|number|currency",
                 ));
@@ -1119,5 +1240,108 @@ pub(crate) fn opt_str(value: Option<&str>) -> TokenStream {
     match value {
         Some(s) => quote!(::core::option::Option::Some(#s)),
         None => quote!(::core::option::Option::None),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use proc_macro2::TokenStream;
+    use quote::quote;
+
+    /// The compile error `#[model(args)]` on `item` gives.
+    fn error(args: TokenStream, item: TokenStream) -> String {
+        let item: syn::ItemStruct = syn::parse2(item).expect("a struct");
+        match super::expand(args, &item) {
+            Ok(_) => panic!("expected a compile error"),
+            Err(err) => err.to_string(),
+        }
+    }
+
+    #[test]
+    fn grant_options_are_checked_at_compile_time() {
+        let scoped_struct = || {
+            quote! {
+                struct Invoice {
+                    id: i64,
+                    #[orm(references(Company, on_delete = restrict))]
+                    company_id: i64,
+                    #[orm(references(Invoice, on_delete = cascade))]
+                    parent_id: i64,
+                    title: String,
+                }
+            }
+        };
+        let cases = [
+            (
+                quote!(scoped_by = company_id),
+                quote!(
+                    struct A {
+                        id: i64,
+                        company_id: i64,
+                    }
+                ),
+                "must be a NOT NULL foreign key",
+            ),
+            (
+                quote!(scoped_by = company_id),
+                quote!(
+                    struct A {
+                        id: i64,
+                        #[orm(references(Company))]
+                        company_id: Option<i64>,
+                    }
+                ),
+                "must be a NOT NULL foreign key",
+            ),
+            (
+                quote!(access_scope(within = company_id)),
+                quote!(
+                    struct A {
+                        id: i64,
+                        company_id: i64,
+                    }
+                ),
+                "must be a NOT NULL foreign key",
+            ),
+            (
+                quote!(access_scope(around = company_id)),
+                scoped_struct(),
+                "expected access_scope(within = column)",
+            ),
+            (
+                quote!(scoped_by = company_id, access_scope),
+                scoped_struct(),
+                "either an access_scope or scoped_by",
+            ),
+            (
+                quote!(scoped_by = company_id, parent = parent_id),
+                scoped_struct(),
+                "a nested model follows its parent row's scope",
+            ),
+            (
+                quote!(access_scope, no_grants),
+                scoped_struct(),
+                "a no_grants model is reached by roles in code only",
+            ),
+        ];
+        for (args, item, expected) in cases {
+            let err = error(args.clone(), item);
+            assert!(err.contains(expected), "#[model({args})]: {err}");
+        }
+    }
+
+    #[test]
+    fn create_only_must_be_a_create_field() {
+        let err = error(
+            quote!(),
+            quote! {
+                struct A {
+                    id: i64,
+                    #[ui(create_only, readonly)]
+                    code: String,
+                }
+            },
+        );
+        assert!(err.contains("is create_only"), "{err}");
     }
 }

@@ -82,6 +82,11 @@ pub enum AppError {
     #[error("Bad request: {0}")]
     BadRequest(String),
 
+    /// The request clashes with the data as it is — a delete refused because
+    /// other rows still point at the row (`"still_referenced"`). A 409.
+    #[error("Conflict: {0}")]
+    Conflict(String),
+
     #[error("Internal error: {0}")]
     Internal(String),
 
@@ -139,6 +144,7 @@ impl AppError {
             Self::NotFound(msg)
             | Self::Auth(msg)
             | Self::BadRequest(msg)
+            | Self::Conflict(msg)
             | Self::Internal(msg)
             | Self::User(msg) => msg.clone(),
         }
@@ -232,6 +238,7 @@ impl ResponseError for AppError {
             Self::Auth(_) | Self::NoAuth => StatusCode::UNAUTHORIZED,
             Self::NotFound(_) => StatusCode::NOT_FOUND,
             Self::BadRequest(_) => StatusCode::BAD_REQUEST,
+            Self::Conflict(_) => StatusCode::CONFLICT,
             _ => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }

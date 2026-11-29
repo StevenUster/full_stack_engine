@@ -26,7 +26,7 @@ pub fn emit(
     title_field: &str,
 ) -> TokenStream {
     let row_json = emit_row_json(ident, cols);
-    let scope = emit_scope(ident, cols);
+    let scope = emit_scope(ident, opts, cols);
     let allowed = emit_allowed_actions(ident, opts);
     let list = emit_list(ident, table, opts, cols);
     let get = emit_get(ident);
@@ -36,6 +36,7 @@ pub fn emit(
     let update = emit_write(ident, cols, Write::Update, true);
     let delete = emit_delete(ident);
     let act = emit_act(ident, opts);
+    let grant_methods = emit_grant_methods(ident, opts);
     let models = quote!(::full_stack_engine::models);
     let hooks = quote!(<#ident as #models::ModelHooks>);
 
@@ -75,20 +76,77 @@ pub fn emit(
             ) -> #models::BoxFuture<'a, #models::AppResult<bool>> {
                 ::std::boxed::Box::pin(async move {
                     match __access.user {
-                        ::core::option::Option::Some(__user) => {
-                            #hooks::can_create(db, __user, __access.parent_id).await
-                        }
+                        ::core::option::Option::Some(__user) => ::core::result::Result::Ok(
+                            #hooks::can_create(db, __user, __access.parent_id).await?
+                                && __fse_grant_can_create(db, __user, __access.parent_id).await?,
+                        ),
                         ::core::option::Option::None => ::core::result::Result::Ok(false),
                     }
                 })
             }
 
+            #grant_methods
             #create
             #update
             #delete
             #act
         }
     }
+}
+
+/// `grant_writable` (for rows grants reach) and `ids_within` (for a scope
+/// inside another) — models without either keep the trait defaults.
+fn emit_grant_methods(ident: &syn::Ident, opts: &ModelOpts) -> TokenStream {
+    let models = quote!(::full_stack_engine::models);
+    let scoped = opts.scoped_by.is_some() || opts.access_scope.is_some() || opts.parent.is_some();
+    let writable = if scoped {
+        quote! {
+            fn grant_writable<'a>(
+                &'a self,
+                db: &'a #models::Db,
+                __user: &'a #models::CurrentUser,
+                __id: i64,
+            ) -> #models::BoxFuture<'a, #models::AppResult<bool>> {
+                ::std::boxed::Box::pin(async move {
+                    match #ident::fetch(db, __id).await? {
+                        ::core::option::Option::Some(__row) => {
+                            __fse_writable(db, __user, &__row).await
+                        }
+                        ::core::option::Option::None => ::core::result::Result::Ok(false),
+                    }
+                })
+            }
+        }
+    } else {
+        quote!()
+    };
+    let within = opts
+        .access_scope
+        .as_ref()
+        .and_then(|s| s.as_deref())
+        .map(|col| {
+            let cid = col_const(col);
+            quote! {
+                fn ids_within<'a>(
+                    &'a self,
+                    db: &'a #models::Db,
+                    __ids: &'a [i64],
+                ) -> #models::BoxFuture<'a, #models::AppResult<::std::vec::Vec<i64>>> {
+                    ::std::boxed::Box::pin(async move {
+                        ::core::result::Result::Ok(
+                            #ident::find()
+                                .filter(#ident::#cid.in_(__ids.iter().copied()))
+                                .fetch_all(db)
+                                .await?
+                                .iter()
+                                .map(|__r| __r.id)
+                                .collect(),
+                        )
+                    })
+                }
+            }
+        });
+    quote!(#writable #within)
 }
 
 /// The `Col` token const the Table derive generates for a column.
@@ -158,9 +216,12 @@ fn emit_row_json(ident: &syn::Ident, cols: &[ColInfo]) -> TokenStream {
 
 /// The access rules every read and write goes through:
 /// `__fse_scope` combines the `owner` column, the model's
-/// `ModelHooks::scope` (or `public_scope` for anonymous access) and the
-/// parent filter, and `__fse_fetch` loads one row by id inside that scope.
-fn emit_scope(ident: &syn::Ident, cols: &[ColInfo]) -> TokenStream {
+/// `ModelHooks::scope` (or `public_scope` for anonymous access), the grant
+/// reach for `<base>.read` and the parent filter, and `__fse_fetch` loads
+/// one row by id inside that scope. `__fse_writable` is the write side of
+/// the grants: whether the user's `<base>.write` reaches a stored row.
+#[allow(clippy::too_many_lines)]
+fn emit_scope(ident: &syn::Ident, opts: &ModelOpts, cols: &[ColInfo]) -> TokenStream {
     let models = quote!(::full_stack_engine::models);
     let hooks = quote!(<#ident as #models::ModelHooks>);
     let owner = cols.iter().find(|c| c.is_owner).map(|c| {
@@ -171,6 +232,44 @@ fn emit_scope(ident: &syn::Ident, cols: &[ColInfo]) -> TokenStream {
             }
         }
     });
+    // The column grants reach rows through: the scope column of a scoped
+    // row, a scope row's own id.
+    let grant_col = match (&opts.scoped_by, &opts.access_scope) {
+        (Some(col), _) => Some(col.as_str()),
+        (None, Some(_)) => Some("id"),
+        (None, None) => None,
+    };
+    let grant = grant_col.map(|col| {
+        let cid = col_const(col);
+        quote! {
+            if let ::core::option::Option::Some(__ids) =
+                #models::grant_read_ids(db, __user, <#ident>::TABLE).await?
+            {
+                __cond = #models::and_opt(__cond, #ident::#cid.in_(__ids.iter().copied()));
+            }
+        }
+    });
+    let parent_col = cols.iter().find(|c| c.is_parent);
+    let writable = if let Some(col) = grant_col {
+        let fid = field_ident(col);
+        quote!(#models::grant_allows(db, __user, <#ident>::TABLE, __row.#fid).await)
+    } else if let Some(c) = parent_col {
+        let fid = field_ident(&c.def.name);
+        quote!(#models::grant_parent_writable(db, __user, <#ident>::TABLE, __row.#fid).await)
+    } else {
+        quote! {
+            let _ = (db, __user, __row);
+            ::core::result::Result::Ok(true)
+        }
+    };
+    let can_create = if grant_col.is_some() || parent_col.is_some() {
+        quote!(#models::grant_can_create(db, __user, <#ident>::TABLE, __parent_id).await)
+    } else {
+        quote! {
+            let _ = (db, __user, __parent_id);
+            ::core::result::Result::Ok(true)
+        }
+    };
     // A nested row is visible only under a parent the user can see — on
     // every path, not just under the parent's URL.
     let parent = cols.iter().find(|c| c.is_parent).map(|c| {
@@ -202,11 +301,28 @@ fn emit_scope(ident: &syn::Ident, cols: &[ColInfo]) -> TokenStream {
                     #[allow(unused_mut)]
                     let mut __cond = #hooks::scope(db, __user).await?;
                     #owner
+                    #grant
                     __cond
                 }
             };
             #parent
             ::core::result::Result::Ok(__cond)
+        }
+
+        async fn __fse_writable(
+            db: &#models::Db,
+            __user: &#models::CurrentUser,
+            __row: &#ident,
+        ) -> #models::AppResult<bool> {
+            #writable
+        }
+
+        async fn __fse_grant_can_create(
+            db: &#models::Db,
+            __user: &#models::CurrentUser,
+            __parent_id: ::core::option::Option<i64>,
+        ) -> #models::AppResult<bool> {
+            #can_create
         }
 
         async fn __fse_fetch(
@@ -495,9 +611,12 @@ fn emit_list(
     } else {
         quote! {
             if let ::core::option::Option::Some(__u) = __access.user {
-                __j["_actions"] = #models::serde_json::json!(
+                let __allowed = if __fse_writable(db, __u, __r).await? {
                     __fse_allowed_actions(__r, db, __u).await?
-                );
+                } else {
+                    ::std::vec::Vec::new()
+                };
+                __j["_actions"] = #models::serde_json::json!(__allowed);
             }
         }
     };
@@ -565,11 +684,19 @@ fn emit_get(ident: &syn::Ident) -> TokenStream {
                 };
                 let (can_edit, can_delete, actions) = match __access.user {
                     ::core::option::Option::None => (false, false, ::std::vec::Vec::new()),
-                    ::core::option::Option::Some(__user) => (
-                        #hooks::can_edit(&__row, db, __user).await?,
-                        #hooks::can_delete(&__row, db, __user).await?,
-                        __fse_allowed_actions(&__row, db, __user).await?,
-                    ),
+                    ::core::option::Option::Some(__user) => {
+                        // A row the user's grants don't reach for writing
+                        // is read-only, whatever the hooks say.
+                        if __fse_writable(db, __user, &__row).await? {
+                            (
+                                #hooks::can_edit(&__row, db, __user).await?,
+                                #hooks::can_delete(&__row, db, __user).await?,
+                                __fse_allowed_actions(&__row, db, __user).await?,
+                            )
+                        } else {
+                            (false, false, ::std::vec::Vec::new())
+                        }
+                    }
                 };
                 ::core::result::Result::Ok(::core::option::Option::Some(#models::RowView {
                     row: __fse_row_json(&__row, __access.user.is_none()),
@@ -719,7 +846,12 @@ enum Write {
 /// the checked `insert!` / `update!` with the typed values and `after_save`.
 #[allow(clippy::too_many_lines)]
 fn emit_write(ident: &syn::Ident, cols: &[ColInfo], kind: Write, possible: bool) -> TokenStream {
-    let form_cols: Vec<&ColInfo> = cols.iter().filter(|c| c.in_form).collect();
+    // `create_only` columns are set once: an update neither reads nor
+    // writes them.
+    let form_cols: Vec<&ColInfo> = cols
+        .iter()
+        .filter(|c| c.in_form && !(kind == Write::Update && c.ui.create_only))
+        .collect();
 
     let models = quote!(::full_stack_engine::models);
     let hooks = quote!(<#ident as #models::ModelHooks>);
@@ -862,7 +994,9 @@ fn emit_write(ident: &syn::Ident, cols: &[ColInfo], kind: Write, possible: bool)
         Write::Create => (
             quote! {
                 #parent_id
-                if !#hooks::can_create(db, __user, __access.parent_id).await? {
+                if !#hooks::can_create(db, __user, __access.parent_id).await?
+                    || !__fse_grant_can_create(db, __user, __access.parent_id).await?
+                {
                     return ::core::result::Result::Err(#models::AppError::NoAuth);
                 }
             },
@@ -875,7 +1009,9 @@ fn emit_write(ident: &syn::Ident, cols: &[ColInfo], kind: Write, possible: bool)
                 else {
                     return ::core::result::Result::Err(__fse_not_found());
                 };
-                if !#hooks::can_edit(&__stored, db, __user).await? {
+                if !__fse_writable(db, __user, &__stored).await?
+                    || !#hooks::can_edit(&__stored, db, __user).await?
+                {
                     return ::core::result::Result::Err(#models::AppError::NoAuth);
                 }
             },
@@ -932,6 +1068,8 @@ fn emit_write(ident: &syn::Ident, cols: &[ColInfo], kind: Write, possible: bool)
                 #(#slug_fills)*
                 #(#default_fills)*
                 let __form = &__submitted;
+                #[allow(unused_variables)]
+                let __table: &'static str = <#ident>::TABLE;
                 #(#parse_stmts)*
                 #(#checks)*
                 #(#unique_checks)*
@@ -1079,11 +1217,25 @@ fn validate_stmt(c: &ColInfo, stored: Option<&TokenStream>) -> TokenStream {
             Some(s) => quote!(#s.#fid == *__x),
             None => quote!(false),
         };
+        let models = quote!(::full_stack_engine::models);
+        // The scope column: a new value must lie inside the write reach
+        // (the old one passed `__fse_writable` already); with an
+        // unrestricted reach the usual visibility check applies.
+        let allowed = if c.is_scope_col {
+            quote! {
+                match #models::grant_scope_ref(db, __user, __table, *__x).await? {
+                    ::core::option::Option::Some(__ok) => __ok,
+                    ::core::option::Option::None => {
+                        #models::ref_visible(db, __user, #target, *__x).await?
+                    }
+                }
+            }
+        } else {
+            quote!(#models::ref_visible(db, __user, #target, *__x).await?)
+        };
         out.push(quote! {
             if let ::core::option::Option::Some(__x) = #present {
-                if !(#unchanged)
-                    && !::full_stack_engine::models::ref_visible(db, __user, #target, *__x).await?
-                {
+                if !(#unchanged) && !(#allowed) {
                     #form::push_error(&mut __errors, #name, "invalid_option");
                 }
             }
@@ -1151,11 +1303,21 @@ fn emit_delete(ident: &syn::Ident) -> TokenStream {
                 else {
                     return ::core::result::Result::Err(__fse_not_found());
                 };
-                if !#hooks::can_delete(&__stored, db, __user).await? {
+                if !__fse_writable(db, __user, &__stored).await?
+                    || !#hooks::can_delete(&__stored, db, __user).await?
+                {
                     return ::core::result::Result::Err(#models::AppError::NoAuth);
                 }
+                // `before_delete` may remove what points at the row (rows a
+                // restrict key protects until then); whatever still does
+                // after it refuses the delete with a conflict, not a 500.
                 #hooks::before_delete(&__stored, db, __user).await?;
-                #ident::delete(db, id).await?;
+                if #models::still_referenced(db, <#ident>::TABLE, id).await? {
+                    return ::core::result::Result::Err(#models::AppError::Conflict(
+                        #models::STILL_REFERENCED.to_string(),
+                    ));
+                }
+                #ident::delete(db, id).await.map_err(#models::delete_error)?;
                 #hooks::after_delete(__stored, db, __user).await?;
                 ::full_stack_engine::events::emit(db, &::full_stack_engine::events::RowDeleted {
                     table: <#ident>::TABLE,
@@ -1202,6 +1364,9 @@ fn emit_act(ident: &syn::Ident, opts: &ModelOpts) -> TokenStream {
                 else {
                     return ::core::result::Result::Err(__fse_not_found());
                 };
+                if !__fse_writable(db, __user, &__row).await? {
+                    return ::core::result::Result::Err(#models::AppError::NoAuth);
+                }
                 #[allow(unreachable_code, clippy::match_single_binding)]
                 match __action {
                     #(#arms)*

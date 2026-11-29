@@ -352,7 +352,7 @@ fn mount_model_route<R: Role>(
         RouteKind::ApiList => r.to(
             move |d: web::Data<AppData>, req: HttpRequest, u: AuthUser<R>, q: Query| async move {
                 u.require_permission(&meta.read_permission())?;
-                let current = CurrentUser::from_claims(&u.claims);
+                let current = u.current();
                 api_list(meta, d, req, q, Some(&current)).await
             },
         ),
@@ -456,7 +456,7 @@ async fn enter<R: Role>(
     if write {
         user.require_permission(&meta.write_permission())?;
     }
-    let current = CurrentUser::from_claims(&user.claims);
+    let current = user.current();
     let parent_id = path_id(req, "parent_id")?;
     let mut parent = Value::Null;
     if let (Some(parent_meta), Some(pid)) = (meta.parent(), parent_id) {
@@ -479,7 +479,7 @@ async fn enter<R: Role>(
         });
     }
     Ok(Cx {
-        can_write: user.claims.role.has_permission(&meta.write_permission()),
+        can_write: current.has_permission(&meta.write_permission()),
         base_path: meta.base_path_in(parent_id),
         user: current,
         parent_id,
@@ -603,6 +603,13 @@ async fn update_submit<R: Role>(
             // The update got past can_edit, so the form stays editable;
             // delete and actions are re-asked of the row as stored.
             let view = meta.resource.get(&req.db(), cx.access(), id).await?;
+            // `create_only` fields aren't submitted on update: show the
+            // stored value.
+            if let Some(stored) = &view {
+                for field in meta.ui.fields.iter().filter(|f| f.create_only) {
+                    row[field.name] = stored.row[field.name].clone();
+                }
+            }
             let mode = FormMode::Edit {
                 can_edit: true,
                 can_delete: !meta.ui.no_delete && view.as_ref().is_some_and(|v| v.can_delete),
@@ -621,8 +628,25 @@ async fn delete_row<R: Role>(
 ) -> AppResult {
     let cx = enter(meta, &data, &req, &user, true).await?;
     let id = required_id(&req, "id")?;
-    meta.resource.delete(&req.db(), cx.access(), id).await?;
-    Ok(HttpResponse::Ok().json(json!({ "ok": true })))
+    match meta.resource.delete(&req.db(), cx.access(), id).await {
+        Ok(()) => Ok(HttpResponse::Ok().json(json!({ "ok": true }))),
+        // Still pointed at: a 409 the page can show (not an error page).
+        Err(AppError::Conflict(code)) => Ok(HttpResponse::Conflict().json(json!({
+            "ok": false,
+            "error": code,
+            "message": form_error_text(&data, &req, &code),
+        }))),
+        Err(err) => Err(err),
+    }
+}
+
+/// The translated `form_errors.<code>` text in the request's language,
+/// else the code.
+fn form_error_text(data: &AppData, req: &HttpRequest, code: &str) -> String {
+    data.locales
+        .get(&data.request_lang(req))
+        .and_then(|t| t["form_errors"][code].as_str())
+        .map_or_else(|| code.to_string(), str::to_string)
 }
 
 /// `POST {base}/{id}/delete`: delete, then go to `_back` (inside this
@@ -636,7 +660,32 @@ async fn delete_form<R: Role>(
 ) -> AppResult {
     let cx = enter(meta, &data, &req, &user, true).await?;
     let id = required_id(&req, "id")?;
-    meta.resource.delete(&req.db(), cx.access(), id).await?;
+    match meta.resource.delete(&req.db(), cx.access(), id).await {
+        Ok(()) => {}
+        // Still pointed at: the row's form again, with the reason.
+        Err(AppError::Conflict(_)) => {
+            let view = meta
+                .resource
+                .get(&req.db(), cx.access(), id)
+                .await?
+                .ok_or_else(|| not_found(meta))?;
+            let mut row = view.row;
+            prepare_rows(meta, &data, &req, std::slice::from_mut(&mut row)).await?;
+            let mode = FormMode::Edit {
+                can_edit: cx.can_write && !meta.ui.no_edit && view.can_edit,
+                can_delete: cx.can_write && !meta.ui.no_delete && view.can_delete,
+                actions: view.actions,
+            };
+            let errors = [FieldError {
+                field: "",
+                code: super::STILL_REFERENCED,
+            }];
+            let mut response = render_form(&data, &req, meta, &cx, &row, &errors, mode).await?;
+            *response.status_mut() = actix_web::http::StatusCode::CONFLICT;
+            return Ok(response);
+        }
+        Err(err) => return Err(err),
+    }
     let target = back_or(&form, &cx.base_path, cx.base_path.clone());
     Ok(see_other(&format!("{}{target}", data.lang_prefix(&req))))
 }
@@ -747,7 +796,7 @@ async fn api_detail<R: Role>(
     user: AuthUser<R>,
 ) -> AppResult {
     user.require_permission(&meta.read_permission())?;
-    let current = CurrentUser::from_claims(&user.claims);
+    let current = user.current();
     let id = required_id(&req, "id")?;
     let mut row = meta
         .resource
@@ -775,6 +824,15 @@ async fn enter_link<R: Role>(
     let cx = enter(owner, data, req, user, write).await?;
     user.require_permission(&link.other().read_permission())?;
     let owner_id = required_id(req, "id")?;
+    // Changing links changes the owner row: its write reach must hold.
+    if write
+        && !owner
+            .resource
+            .grant_writable(&req.db(), &cx.user, owner_id)
+            .await?
+    {
+        return Err(AppError::NoAuth);
+    }
     let mut row = owner
         .resource
         .get(&req.db(), cx.access(), owner_id)
@@ -956,9 +1014,22 @@ async fn render_form(
         } => (false, can_edit, can_delete, actions),
     };
     let mut meta_ctx = meta_context(meta, &cx.base_path, can_edit);
-    if can_edit {
-        add_relation_options(meta, &req.db(), &cx.user, &mut meta_ctx).await?;
-    }
+    add_relation_options(
+        meta,
+        &req.db(),
+        &cx.user,
+        &mut meta_ctx,
+        row,
+        can_edit,
+        is_new,
+    )
+    .await?;
+    // Errors of no single field (a refused delete): shown above the form.
+    let general_errors: Vec<&str> = errors
+        .iter()
+        .filter(|e| e.field.is_empty())
+        .map(|e| e.code)
+        .collect();
     let related = match row["id"].as_i64() {
         Some(id) if !is_new => related_panels(meta, &req.db(), &cx.user, id).await?,
         _ => Vec::new(),
@@ -967,6 +1038,7 @@ async fn render_form(
         "meta": meta_ctx,
         "row": row,
         "errors": errors,
+        "general_errors": general_errors,
         "is_new": is_new,
         "can_edit": can_edit,
         "can_delete": can_delete,
@@ -1049,27 +1121,69 @@ async fn related_panels(
 /// Foreign-key form columns get `options: [{ id, title }]` — the related
 /// rows the user may read (permission + scope). Without read permission the
 /// options stay `null`, and a submitted id is rejected anyway.
+///
+/// The scope column of a model grants reach (`scoped_by`, or `within` of a
+/// scope) offers the scope rows inside the user's **write** reach instead —
+/// the only values the save accepts, read permission on them or not. A
+/// column that can't change here (a read-only form, or a `create_only`
+/// column of a stored row) gets just its current row, to show its title.
 async fn add_relation_options(
     meta: &'static ModelMeta,
     db: &super::Db,
     user: &CurrentUser,
     meta_ctx: &mut Value,
+    row: &Value,
+    editable: bool,
+    is_new: bool,
 ) -> AppResult<()> {
     let Some(columns) = meta_ctx["form_columns"].as_array_mut() else {
         return Ok(());
     };
+    let scope_column = meta.scope_column();
     for col in columns {
         if col["widget"] != "relation" {
             continue;
         }
-        let Some(target) = col["name"]
-            .as_str()
-            .and_then(|name| meta.table.column(name))
+        let Some(name) = col["name"].as_str().map(str::to_string) else {
+            continue;
+        };
+        let Some(target) = meta
+            .table
+            .column(&name)
             .and_then(|c| c.references.as_ref())
             .and_then(|fk| model_by_struct(&fk.table))
         else {
             continue;
         };
+        if !editable || (!is_new && col["create_only"] == true) {
+            let current = row[&name]
+                .as_i64()
+                .or_else(|| row[&name].as_str().and_then(|s| s.parse().ok()));
+            if let Some(id) = current {
+                let refs = target.resource.refs(db, &[id]).await?;
+                col["options"] = Value::Array(
+                    refs.get(&id)
+                        .map(|r| json!({ "id": id, "title": r.title }))
+                        .into_iter()
+                        .collect(),
+                );
+            }
+            continue;
+        }
+        if scope_column == Some(name.as_str())
+            && let Some(ids) =
+                crate::grants::allowed(db, user, target, &meta.write_permission()).await?
+        {
+            let shown = &ids[..ids.len().min(usize::try_from(MAX_OPTIONS).unwrap_or(0))];
+            let refs = target.resource.refs(db, shown).await?;
+            let mut options: Vec<Value> = shown
+                .iter()
+                .filter_map(|id| refs.get(id).map(|r| json!({ "id": id, "title": r.title })))
+                .collect();
+            options.sort_by_key(|o| o["title"].to_string().to_lowercase());
+            col["options"] = Value::Array(options);
+            continue;
+        }
         if !user.has_permission(&target.read_permission()) {
             continue;
         }
@@ -1337,6 +1451,7 @@ fn meta_context(meta: &'static ModelMeta, base_path: &str, can_write: bool) -> V
             "options": f.options.map(|options| options()),
             "required": f.required,
             "readonly": f.readonly,
+            "create_only": f.create_only,
             "nullable": c.nullable,
             "filter": f.filter.map(super::UiFilter::as_str),
             "filter_params": f.filter.map(|kind| kind.params(&c.name)).unwrap_or_default(),

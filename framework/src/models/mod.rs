@@ -51,9 +51,9 @@ pub use routes::{RouteInfo, RouteKind, mount_all, route_table};
 /// The portal's pages get no model entries, `portal: true`, and `user` from
 /// the portal account.
 ///
-/// Only the token is checked here (no database round trip) — it decides
-/// what links to show, never what a request may do; every generated
-/// endpoint re-checks permissions itself.
+/// Only the token (and, with a grants loader, the grants the request
+/// already loaded) is read here — it decides what links to show, never what
+/// a request may do; every generated endpoint re-checks permissions itself.
 pub fn inject_nav<R: crate::structs::Role>(
     req: &actix_web::HttpRequest,
     value: &mut serde_json::Value,
@@ -64,7 +64,15 @@ pub fn inject_nav<R: crate::structs::Role>(
         return;
     }
     let claims = crate::auth::read_jwt::<R>(req).ok();
-    let user = claims.as_ref().map(CurrentUser::from_claims);
+    // With a grants loader the page loaded the user's grants before
+    // rendering (see `grants::preload`), so granted sections show too.
+    let user = claims.as_ref().map(|claims| {
+        let user = CurrentUser::from_claims(claims);
+        match crate::grants::cached(req, user.id()) {
+            Some(grants) => user.with_grants(grants),
+            None => user,
+        }
+    });
     let nav = nav_entries(value.get("t"), user.as_ref());
     let modules = req
         .app_data::<crate::modules::EnabledModules>()
@@ -284,6 +292,15 @@ pub struct UiModel {
     /// `parent = event_id` — the foreign key to the parent model this one
     /// is nested under (routes, scope, permission base).
     pub parent: Option<&'static str>,
+    /// `scoped_by = company_id` — the foreign key to the access scope each
+    /// row belongs to; grants reach rows through it (see [`crate::grants`]).
+    pub scoped_by: Option<&'static str>,
+    /// `access_scope` / `access_scope(within = company_id)` — this model's
+    /// rows are access scopes grants can name.
+    pub access_scope: Option<UiAccessScope>,
+    /// `no_grants` — data never grants this model's permissions; only roles
+    /// in code reach it.
+    pub no_grants: bool,
     /// `order_by = "-date"` — the list's default order: column, descending.
     pub order_by: Option<(&'static str, bool)>,
     /// `per_page = 25` — the list's default page size.
@@ -310,6 +327,14 @@ pub struct UiModel {
     /// not json, not owner/parent) and the exact set the generated
     /// `create`/`update` code binds, so the two can never drift.
     pub form_fields: &'static [&'static str],
+}
+
+/// `#[model(access_scope)]`: the model's rows are access scopes.
+#[derive(Debug, Clone, Copy)]
+pub struct UiAccessScope {
+    /// `within = company_id` — each row lies inside a row of another access
+    /// scope; a grant on that row reaches this one too.
+    pub within: Option<&'static str>,
 }
 
 /// Where a model's sidebar entry goes and how it looks.
@@ -358,6 +383,9 @@ pub struct UiField {
     pub filter: Option<UiFilter>,
     /// `#[ui(readonly)]` — show but never edit in generated forms.
     pub readonly: bool,
+    /// `#[ui(create_only)]` — a form field when creating, fixed afterwards:
+    /// shown read-only on the edit page and never changed by an update.
+    pub create_only: bool,
     /// `#[ui(hidden)]` — never show in generated UI or JSON. json/blob
     /// columns and secret-looking names (`password`, `*_token`, `secret`,
     /// `*_hash`, `api_key`) are hidden by default.
@@ -616,8 +644,9 @@ pub trait Model: ModelHooks {
 /// This runs all of them, in that order, through the same code the generated
 /// route uses — so a rule written once on the model holds on every path.
 ///
-/// The user is the one the request is for: in a handler,
-/// `CurrentUser::from_claims(&user.claims)` of its `AuthUser`.
+/// The user is the one the request is for: in a handler, `user.current()`
+/// of its `AuthUser` (which carries the user's grants), or the
+/// `CurrentUser` the handler extracted.
 ///
 /// # Errors
 ///
@@ -688,6 +717,167 @@ pub async fn visible_parent_ids(
     meta.resource.visible_ids(db, Access::user(user)).await
 }
 
+fn registered(table: &str) -> AppResult<&'static ModelMeta> {
+    model(table)
+        .ok_or_else(|| AppError::Internal(format!("`{table}` is not a registered #[model]")))
+}
+
+/// For the code `#[model]` emits: the scope rows (by id) whose rows of
+/// `table` the user may read — `None` = no restriction. Not part of the
+/// public API.
+#[doc(hidden)]
+pub async fn grant_read_ids(
+    db: &Db,
+    user: &CurrentUser,
+    table: &str,
+) -> AppResult<Option<std::sync::Arc<[i64]>>> {
+    let meta = registered(table)?;
+    let Some(scope) = meta.grant_scope() else {
+        return Ok(None);
+    };
+    crate::grants::allowed(db, user, scope, &meta.read_permission()).await
+}
+
+/// For the code `#[model]` emits: whether the user's write reach on
+/// `table` contains scope row `value` (a stored row's scope column, or a
+/// scope row's own id). Not part of the public API.
+#[doc(hidden)]
+pub async fn grant_allows(db: &Db, user: &CurrentUser, table: &str, value: i64) -> AppResult<bool> {
+    let meta = registered(table)?;
+    let Some(scope) = meta.grant_scope() else {
+        return Ok(true);
+    };
+    let ids = crate::grants::allowed(db, user, scope, &meta.write_permission()).await?;
+    Ok(crate::grants::reaches(ids.as_ref(), value))
+}
+
+/// For the code `#[model]` emits: whether the user may change the parent
+/// row `parent_id` a nested row of `table` hangs under — its children are
+/// changed with the parent's write permission, so they follow its reach.
+/// Not part of the public API.
+#[doc(hidden)]
+pub async fn grant_parent_writable(
+    db: &Db,
+    user: &CurrentUser,
+    table: &str,
+    parent_id: i64,
+) -> AppResult<bool> {
+    match registered(table)?.parent() {
+        Some(parent) => parent.resource.grant_writable(db, user, parent_id).await,
+        None => Ok(true),
+    }
+}
+
+/// For the code `#[model]` emits: whether the user's grants allow creating
+/// any row of `table` — under `parent_id` for a nested model. A scoped row
+/// needs write reach on some scope row; a top-level scope row (a new
+/// company) needs it everywhere. Not part of the public API.
+#[doc(hidden)]
+pub async fn grant_can_create(
+    db: &Db,
+    user: &CurrentUser,
+    table: &str,
+    parent_id: Option<i64>,
+) -> AppResult<bool> {
+    let meta = registered(table)?;
+    if let Some(parent) = meta.parent() {
+        return match parent_id {
+            Some(pid) => parent.resource.grant_writable(db, user, pid).await,
+            None => Ok(true),
+        };
+    }
+    let write = meta.write_permission();
+    Ok(match meta.scope_column_target() {
+        // A row filed under a scope: some scope inside the reach.
+        Some(target) => crate::grants::allowed(db, user, target, &write)
+            .await?
+            .is_none_or(|ids| !ids.is_empty()),
+        // A scope row of its own: everywhere only.
+        None if meta.ui.access_scope.is_some() => crate::grants::allowed(db, user, meta, &write)
+            .await?
+            .is_none(),
+        None => true,
+    })
+}
+
+/// For the code `#[model]` emits: whether `value` may be stored in the scope
+/// column of `table` (`scoped_by`, or `within` of a scope) — `Some(ok)` when
+/// the user's write reach is restricted, `None` when it isn't (then the
+/// usual foreign-key visibility check applies). Not part of the public API.
+#[doc(hidden)]
+pub async fn grant_scope_ref(
+    db: &Db,
+    user: &CurrentUser,
+    table: &str,
+    value: i64,
+) -> AppResult<Option<bool>> {
+    let meta = registered(table)?;
+    let Some(target) = meta.scope_column_target() else {
+        return Ok(None);
+    };
+    let ids = crate::grants::allowed(db, user, target, &meta.write_permission()).await?;
+    Ok(ids.map(|ids| ids.binary_search(&value).is_ok()))
+}
+
+/// For the code `#[model]` emits: whether another row still points at row
+/// `id` of `table` through a foreign key that keeps it (no `on_delete`, or
+/// `restrict`) — deleting it would fail, so the delete answers
+/// [`AppError::Conflict`] before any hook runs. Not part of the public API.
+///
+/// # Errors
+///
+/// Database errors.
+#[doc(hidden)]
+pub async fn still_referenced(db: &Db, table: &str, id: i64) -> AppResult<bool> {
+    let meta = registered(table)?;
+    let keeps = |column: &ColumnDef| {
+        column.references.as_ref().is_some_and(|fk| {
+            (fk.table == meta.table.struct_name || fk.table == meta.table.name)
+                && !matches!(
+                    fk.on_delete,
+                    Some(fse_schema::OnDelete::Cascade | fse_schema::OnDelete::SetNull)
+                )
+        })
+    };
+    let tables = registered_models()
+        .iter()
+        .map(|m| &m.table)
+        .chain(registered_links().iter().map(|l| &l.table));
+    for other in tables {
+        for column in other.columns.iter().filter(|c| keeps(c)) {
+            // Identifiers come from the compiled-in schema, never from input.
+            let sql = format!(
+                "SELECT EXISTS(SELECT 1 FROM {} WHERE {} = ?)",
+                fse_schema::sql::quote_ident(&other.name),
+                fse_schema::sql::quote_ident(&column.name)
+            );
+            let found: bool = sqlx::query_scalar(&sql).bind(id).fetch_one(db).await?;
+            if found {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// For the code `#[model]` emits: a failed delete — a foreign key the
+/// framework didn't know about still pointing at the row is
+/// [`AppError::Conflict`] too. Not part of the public API.
+#[doc(hidden)]
+#[must_use]
+pub fn delete_error(err: sqlx::Error) -> AppError {
+    if let sqlx::Error::Database(db) = &err
+        && db.is_foreign_key_violation()
+    {
+        return AppError::Conflict(STILL_REFERENCED.to_string());
+    }
+    AppError::Db(err)
+}
+
+/// The [`AppError::Conflict`] message (and form error code) of a delete
+/// refused because other rows still point at the row.
+pub const STILL_REFERENCED: &str = "still_referenced";
+
 /// Checks what no single `#[model]` expansion can see: that parents,
 /// shown relations and link ends name registered models, that nesting is
 /// one level deep, and that no two models claim the same URL. Every problem
@@ -719,6 +909,7 @@ pub fn check() -> Result<(), String> {
     }
     for m in models {
         let name = &m.table.struct_name;
+        check_grants(m, models, &mut problems);
         if let Some(column) = m.ui.parent {
             match m.parent() {
                 None => problems.push(format!(
@@ -838,6 +1029,64 @@ pub fn check() -> Result<(), String> {
     }
 }
 
+/// The grant options of one model: scope columns name access scopes, the
+/// `within` chain ends, and nothing a grant reaches escapes its check.
+fn check_grants(m: &'static ModelMeta, models: &'static [ModelMeta], problems: &mut Vec<String>) {
+    let name = &m.table.struct_name;
+    let is_scope = |t: Option<&'static ModelMeta>| t.is_some_and(|t| t.ui.access_scope.is_some());
+    if let Some(column) = m.ui.scoped_by
+        && !is_scope(m.target_of(column))
+    {
+        problems.push(format!(
+            "{name}: scoped_by column `{column}` must reference a #[model(access_scope)] struct"
+        ));
+    }
+    if let Some(column) = m.ui.access_scope.and_then(|s| s.within) {
+        if !is_scope(m.scope_within()) {
+            problems.push(format!(
+                "{name}: access_scope(within = {column}) must reference another \
+                 #[model(access_scope)] struct"
+            ));
+        }
+        // Follow the chain: it must end, not come back here.
+        let mut current = m.scope_within();
+        for _ in 0..models.len() {
+            match current {
+                Some(next) if std::ptr::eq(next, m) => {
+                    problems.push(format!(
+                        "{name}: access_scope(within = ...) goes round in a circle"
+                    ));
+                    break;
+                }
+                Some(next) => current = next.scope_within(),
+                None => break,
+            }
+        }
+    }
+    if let Some(parent) = m.parent()
+        && parent.grant_scope().is_some()
+        && m.ui.permission.is_some()
+    {
+        problems.push(format!(
+            "{name}: a model nested under the access-scoped `{}` shares its permission — \
+             drop permission = \"...\" (its rows are reached through the parent row)",
+            parent.table.struct_name
+        ));
+    }
+    if m.ui.no_grants
+        && let Some(other) = models.iter().find(|o| {
+            !o.ui.no_grants && !o.ui.disabled && o.permission_base() == m.permission_base()
+        })
+    {
+        problems.push(format!(
+            "{name}: no_grants, but `{}` shares its permission `{}` and can be granted — \
+             give one of them its own permission = \"...\"",
+            other.table.struct_name,
+            m.permission_base()
+        ));
+    }
+}
+
 impl ModelMeta {
     /// The base permission name: `permission = "..."`, else the parent's
     /// (a nested model belongs to its parent's feature), else the table
@@ -868,6 +1117,47 @@ impl ModelMeta {
     #[must_use]
     pub fn parent(&self) -> Option<&'static ModelMeta> {
         let column = self.table.column(self.ui.parent?)?;
+        model_by_struct(&column.references.as_ref()?.table)
+    }
+
+    /// The access scope grants reach this model's rows through: the
+    /// `scoped_by` target, or the model itself for an `access_scope`.
+    /// `None`: no scope — a permission held anywhere reaches every row.
+    #[must_use]
+    pub fn grant_scope(&'static self) -> Option<&'static ModelMeta> {
+        if self.ui.access_scope.is_some() {
+            return Some(self);
+        }
+        self.target_of(self.ui.scoped_by?)
+    }
+
+    /// For an `access_scope(within = col)`: the scope its rows lie inside.
+    #[must_use]
+    pub fn scope_within(&self) -> Option<&'static ModelMeta> {
+        self.target_of(self.ui.access_scope?.within?)
+    }
+
+    /// The scope the model's scope column names — the `scoped_by` target,
+    /// or the `within` scope of an access scope. A value stored in that
+    /// column must lie inside the user's write reach.
+    #[must_use]
+    pub fn scope_column_target(&self) -> Option<&'static ModelMeta> {
+        match self.ui.scoped_by {
+            Some(column) => self.target_of(column),
+            None => self.scope_within(),
+        }
+    }
+
+    /// The scope column (`scoped_by`, or `within` of an access scope).
+    #[must_use]
+    pub fn scope_column(&self) -> Option<&'static str> {
+        self.ui
+            .scoped_by
+            .or_else(|| self.ui.access_scope.and_then(|s| s.within))
+    }
+
+    fn target_of(&self, column: &str) -> Option<&'static ModelMeta> {
+        let column = self.table.column(column)?;
         model_by_struct(&column.references.as_ref()?.table)
     }
 
@@ -1115,6 +1405,9 @@ mod tests {
         title_field: "title",
         owner: None,
         parent: None,
+        scoped_by: None,
+        access_scope: None,
+        no_grants: false,
         order_by: None,
         per_page: None,
         public_order_by: None,
@@ -1300,6 +1593,7 @@ mod tests {
             search: false,
             filter: None,
             readonly: false,
+            create_only: false,
             hidden: false,
             private: false,
             required: false,

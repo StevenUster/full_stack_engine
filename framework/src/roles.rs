@@ -142,15 +142,9 @@ macro_rules! define_roles {
                 };
                 // `"crm.*"` grants every `crm.<something>` — a whole
                 // module's permissions in one entry.
-                declared.iter().any(|d| {
-                    *d == permission
-                        || d.strip_suffix(".*").is_some_and(|base| {
-                            permission
-                                .strip_prefix(base)
-                                .and_then(|rest| rest.strip_prefix('.'))
-                                .is_some_and(|rest| !rest.is_empty())
-                        })
-                })
+                declared
+                    .iter()
+                    .any(|d| $crate::roles::entry_grants(d, permission))
             }
         }
 
@@ -180,6 +174,24 @@ macro_rules! define_roles {
     };
 }
 
+/// Whether one declared permission entry grants `permission`: the same name,
+/// or a wildcard `"crm.*"` for any `crm.<something>`. `"crm.*"` doesn't grant
+/// `"crm"`, `"crm."`, `"crmx.read"` or the empty string.
+///
+/// The one definition of matching, shared by `define_roles!` and
+/// [`Grants`](crate::grants::Grants). Not part of the public API.
+#[doc(hidden)]
+#[must_use]
+pub fn entry_grants(entry: &str, permission: &str) -> bool {
+    entry == permission
+        || entry.strip_suffix(".*").is_some_and(|base| {
+            permission
+                .strip_prefix(base)
+                .and_then(|rest| rest.strip_prefix('.'))
+                .is_some_and(|rest| !rest.is_empty())
+        })
+}
+
 /// Whether `permissions` contains `wanted` — a `const fn`, so `define_roles!`
 /// can find its no-access role at compile time. Not part of the public API.
 #[doc(hidden)]
@@ -205,7 +217,19 @@ pub const fn declares(permissions: &[&str], wanted: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::declares;
+    use super::{declares, entry_grants};
+
+    #[test]
+    fn entries_grant_exact_names_and_wildcards() {
+        assert!(entry_grants("crm.read", "crm.read"));
+        assert!(entry_grants("crm.*", "crm.read"));
+        assert!(entry_grants("crm.*", "crm.contacts.write"));
+        for not in ["crm", "crm.", "crmx.read", ""] {
+            assert!(!entry_grants("crm.*", not), "{not}");
+        }
+        assert!(!entry_grants("crm.read", "crm.write"));
+        assert!(!entry_grants("", "crm.read"));
+    }
 
     #[test]
     fn declares_matches_whole_entries_only() {

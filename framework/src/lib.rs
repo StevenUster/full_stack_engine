@@ -26,6 +26,7 @@ pub mod error;
 pub mod events;
 pub mod filters;
 pub mod forms;
+pub mod grants;
 pub mod i18n;
 pub mod mail;
 pub mod maintenance;
@@ -284,6 +285,10 @@ impl RenderTplExt for actix_web::HttpRequest {
                 serde_json::Value::Object(base)
             };
 
+            // The injectors are synchronous: load the user's grants (once per
+            // request) first, so the sidebar shows the sections they grant.
+            grants::preload(self).await;
+
             // Locale context first, app injector second — an app that wants
             // to override `t`/`lang` for a request simply wins.
             app_data.inject_request_context(self, &mut value);
@@ -507,6 +512,9 @@ pub struct FrameworkApp {
     role_grants: Option<fn(&str) -> bool>,
     commands: Vec<modules::Command>,
     tenancy: Option<tenancy::Tenancy>,
+    grants_loader: grants::GrantsLoader,
+    /// The app's hand-written permissions, for the grants catalog.
+    permissions: Vec<&'static str>,
 }
 
 impl Default for FrameworkApp {
@@ -541,6 +549,8 @@ impl FrameworkApp {
             role_grants: None,
             commands: Vec::new(),
             tenancy: None,
+            grants_loader: grants::GrantsLoader::default(),
+            permissions: Vec::new(),
         }
     }
 
@@ -753,6 +763,40 @@ impl FrameworkApp {
                 .iter()
                 .any(|role| !role.is_admin() && role.has_permission(permission))
         });
+        self
+    }
+
+    /// Permissions from data: `load` returns what the signed-in user's rows
+    /// (role assignments, memberships, …) grant, each with where it applies.
+    /// It runs at most once per request, with the request's database, for
+    /// users whose role is neither an admin nor the no-access role — on top
+    /// of the role's own permissions. See [`grants`] for the model options
+    /// that decide which rows a grant reaches.
+    ///
+    /// ```ignore
+    /// .models::<AppRole>()
+    /// .grants(|db, user| async move { access::grants_of(&db, user.id()).await })
+    /// ```
+    #[must_use]
+    pub fn grants<F, Fut>(mut self, load: F) -> Self
+    where
+        F: Fn(models::Db, models::CurrentUser) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = error::AppResult<grants::Grants>> + Send + 'static,
+    {
+        self.grants_loader = grants::GrantsLoader::new(load);
+        self
+    }
+
+    /// Permissions the app's hand-written routes check (`reports.export`),
+    /// so a role editor offers them next to the models' — see
+    /// [`grants::Catalog`]. Modules declare theirs with
+    /// [`modules::ModuleDef::permissions`].
+    #[must_use]
+    pub fn permissions<I>(mut self, permissions: I) -> Self
+    where
+        I: IntoIterator<Item = &'static str>,
+    {
+        self.permissions.extend(permissions);
         self
     }
 
@@ -1255,7 +1299,11 @@ impl FrameworkApp {
             .into_iter()
             .flatten()
             .collect();
-        if let Some(grants) = self.role_grants {
+        // With a grants loader, data hands permissions out — no role needs
+        // to hold them.
+        if let Some(grants) = self.role_grants
+            && self.grants_loader.0.is_none()
+        {
             for module in &self.modules {
                 for permission in module.permissions.iter().filter(|p| !grants(p)) {
                     warn!(
@@ -1319,6 +1367,12 @@ impl FrameworkApp {
         templates: TemplateMode,
         tenancy: Option<tenancy::TenancyRuntime>,
     ) -> Result<AppStack, String> {
+        if self.grants_loader.0.is_some() && self.user_reader.is_none() {
+            return Err(
+                "FrameworkApp::grants needs the app's role type: call .models::<AppRole>() too"
+                    .to_string(),
+            );
+        }
         let tenancy = self.tenancy_state(tenancy, &cfg)?;
         let active_theme = cfg.theme.clone().or_else(|| self.active_theme.take());
         let theme_stack =
@@ -1444,6 +1498,8 @@ impl FrameworkApp {
             rate_limit,
             page_contexts: web::Data::new(page_contexts),
             user_reader: auth::UserReader(self.user_reader),
+            grants_loader: self.grants_loader.clone(),
+            catalog: web::Data::new(grants::Catalog::build(&self.modules, &self.permissions)),
             enabled_modules,
             config_installs,
             cfg,
@@ -1479,6 +1535,8 @@ pub(crate) struct AppStack {
     rate_limit: rate_limiter::RateLimit<rate_limiter::ProxyIpExceptPaths>,
     page_contexts: web::Data<PageContexts>,
     user_reader: auth::UserReader,
+    grants_loader: grants::GrantsLoader,
+    catalog: web::Data<grants::Catalog>,
     enabled_modules: modules::EnabledModules,
     config_installs: Vec<modules::ParsedConfig>,
     tenancy: Option<web::Data<tenancy::TenancyState>>,
@@ -1544,6 +1602,8 @@ impl AppStack {
         let mut app = App::new()
             .app_data(self.page_contexts.clone())
             .app_data(self.user_reader)
+            .app_data(self.grants_loader.clone())
+            .app_data(self.catalog.clone())
             .app_data(self.enabled_modules.clone())
             .app_data(self.maintenance.clone())
             .app_data(web::Data::new(self.app_data()))
