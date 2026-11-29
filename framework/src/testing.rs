@@ -408,13 +408,17 @@ impl TestApp {
             Some(Schema::Hook(hook))
         };
         let cfg = std::sync::Arc::new(config(TEST_SECRET));
-        let registry = std::sync::Arc::new(TenantRegistry::new(
-            platform.clone(),
-            Storage::Memory(std::sync::Mutex::new(std::collections::HashMap::new())),
-            schema,
-            &cfg.protocol,
-            &cfg.domain,
-        ));
+        let on_provision = app.tenancy.as_ref().and_then(|t| t.on_provision.clone());
+        let registry = std::sync::Arc::new(
+            TenantRegistry::new(
+                platform.clone(),
+                Storage::Memory(std::sync::Mutex::new(std::collections::HashMap::new())),
+                schema,
+                &cfg.protocol,
+                &cfg.domain,
+            )
+            .with_on_provision(on_provision),
+        );
         let commands = app.all_commands();
         let runtime = crate::tenancy::TenancyRuntime {
             registry: registry.clone(),

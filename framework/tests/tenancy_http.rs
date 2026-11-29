@@ -744,3 +744,68 @@ async fn an_app_with_tenancy_refuses_what_it_cannot_do_yet() {
     .await;
     assert!(with_startup.err().expect("refused").contains("on_startup"));
 }
+
+#[actix_web::test]
+async fn new_tenants_get_the_apps_starter_data() {
+    let app = TestApp::new(framework_app(Tenancy::subdomain::<AppRole>().on_provision(
+        |cx| async move {
+            if cx.name == "Broken" {
+                return Err(full_stack_engine::error::AppError::Internal(
+                    "no starter data".into(),
+                ));
+            }
+            let bot: i64 = sqlx::query_scalar(
+                "INSERT INTO users (email, password) VALUES (?, '!') RETURNING id",
+            )
+            .bind(format!("bot@{}.invalid", cx.slug))
+            .fetch_one(&cx.db)
+            .await?;
+            sqlx::query("INSERT INTO tenant_notes (user_id, title) VALUES (?, ?)")
+                .bind(bot)
+                .bind(format!("Welcome to {} ({})", cx.name, cx.slug))
+                .execute(&cx.db)
+                .await?;
+            Ok(())
+        },
+    )))
+    .await;
+    let count = async |slug: &str| {
+        let tenant = TestTenant {
+            id: 0,
+            slug: slug.into(),
+            db: app.db.clone(),
+        };
+        let res = app.get("/count").on(&tenant).send().await;
+        (res.status, res.body)
+    };
+
+    // A test tenant gets it…
+    let bare = app.tenant("bare").await;
+    let title: String = sqlx::query_scalar("SELECT title FROM tenant_notes")
+        .fetch_one(&bare.db)
+        .await
+        .unwrap();
+    assert_eq!(title, "Welcome to bare (bare)");
+
+    // …and so does one a customer signs up.
+    let founder = app.account("starter@new.test").await;
+    let signup = |name: &'static str, slug: &'static str| {
+        app.post("/tenants/new")
+            .as_user(&founder)
+            .form(&[("name", name), ("slug", slug)])
+            .send()
+    };
+    let res = signup("Acme GmbH", "acme").await;
+    assert_eq!(res.status, 200, "{}", res.body);
+    assert_eq!(count("acme").await, (200, "1".to_string()));
+
+    // A failing hook undoes the signup: no tenant, and the slug is free.
+    let res = signup("Broken", "broken").await;
+    assert_ne!(res.status, 200, "{}", res.body);
+    assert_eq!(count("broken").await.0, 404);
+    let portal = app.get("/").as_user(&founder).send().await;
+    assert!(!portal.body.contains("TENANT broken"), "{}", portal.body);
+    let res = signup("Fixed", "broken").await;
+    assert_eq!(res.status, 200, "{}", res.body);
+    assert_eq!(count("broken").await, (200, "1".to_string()));
+}

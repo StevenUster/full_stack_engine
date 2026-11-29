@@ -25,6 +25,8 @@ export interface ModelColumn {
   options: any[] | null;
   required: boolean;
   readonly: boolean;
+  /** `#[ui(create_only)]` — a field when creating, read-only afterwards. */
+  create_only: boolean;
   nullable: boolean;
   /** `#[ui(filter)]` kind, `null` when the column isn't a filter. */
   filter: "exact" | "contains" | "range" | null;
@@ -107,6 +109,8 @@ export interface ModelFormPage {
   meta: ModelMetaContext;
   row: ModelRow;
   errors: { field: string; code: string }[];
+  /** Codes of errors that belong to no field (a refused delete). */
+  general_errors: string[];
   is_new: boolean;
   /** Write permission, `no_edit` and the model's `can_edit` hook, combined. */
   can_edit: boolean;

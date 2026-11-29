@@ -900,15 +900,19 @@ impl FrameworkApp {
                 .await
                 .unwrap_or_else(|err| fail(format!("Failed to load migrations: {err}"))),
         };
-        let registry = std::sync::Arc::new(tenancy::registry::TenantRegistry::new(
-            platform,
-            tenancy::registry::Storage::Dir(tenancy_cfg.tenants_dir.clone()),
-            Some(tenancy::registry::Schema::Migrator(std::sync::Arc::new(
-                migrator,
-            ))),
-            &cfg.protocol,
-            &cfg.domain,
-        ));
+        let on_provision = self.tenancy.as_ref().and_then(|t| t.on_provision.clone());
+        let registry = std::sync::Arc::new(
+            tenancy::registry::TenantRegistry::new(
+                platform,
+                tenancy::registry::Storage::Dir(tenancy_cfg.tenants_dir.clone()),
+                Some(tenancy::registry::Schema::Migrator(std::sync::Arc::new(
+                    migrator,
+                ))),
+                &cfg.protocol,
+                &cfg.domain,
+            )
+            .with_on_provision(on_provision),
+        );
         registry
             .migrate_all()
             .await

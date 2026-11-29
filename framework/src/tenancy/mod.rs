@@ -201,7 +201,23 @@ impl RequestDb for HttpRequest {
 /// invitations offer its roles.
 pub struct Tenancy {
     pub(crate) def: TenancyDef,
+    pub(crate) on_provision: Option<ProvisionFn>,
 }
+
+/// What [`Tenancy::on_provision`] gets: the new tenant's database (migrated,
+/// its founder's profile already in `users`) and who it is.
+#[non_exhaustive]
+pub struct ProvisionCx {
+    pub db: sqlx::SqlitePool,
+    pub slug: String,
+    pub name: String,
+}
+
+pub(crate) type ProvisionFn = std::sync::Arc<
+    dyn Fn(ProvisionCx) -> futures::future::BoxFuture<'static, crate::error::AppResult<()>>
+        + Send
+        + Sync,
+>;
 
 /// What the framework needs from the app's role type, without being
 /// generic over it.
@@ -224,6 +240,7 @@ impl Tenancy {
                 admin_roles: admin_roles::<R>,
                 max_tenants_per_account: 5,
             },
+            on_provision: None,
         }
     }
 
@@ -231,6 +248,27 @@ impl Tenancy {
     #[must_use]
     pub fn max_tenants_per_account(mut self, max: u32) -> Self {
         self.def.max_tenants_per_account = i64::from(max);
+        self
+    }
+
+    /// Runs once for every new tenant, after its database is migrated and
+    /// its founder's profile is in — the place for starter data every
+    /// customer begins with (default roles, number ranges, …). An error
+    /// undoes the signup: the tenant, its database and its slug are gone,
+    /// and the founder sees the failure. `TestApp::tenant` runs it too.
+    ///
+    /// ```ignore
+    /// .tenancy(Tenancy::subdomain::<AppRole>().on_provision(|cx| async move {
+    ///     access::seed_starter_roles(&cx.db).await
+    /// }))
+    /// ```
+    #[must_use]
+    pub fn on_provision<F, Fut>(mut self, hook: F) -> Self
+    where
+        F: Fn(ProvisionCx) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = crate::error::AppResult<()>> + Send + 'static,
+    {
+        self.on_provision = Some(std::sync::Arc::new(move |cx| Box::pin(hook(cx))));
         self
     }
 }

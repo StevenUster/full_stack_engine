@@ -159,7 +159,13 @@ const title = t.models[meta.table].title ?? meta.table;
       btn.addEventListener("click", async () => {
         if (!confirm(btn.getAttribute("data-confirm") ?? "Delete?")) return;
         const res = await fetch(btn.getAttribute("data-fse-delete") ?? "", { method: "DELETE" });
-        if (res.ok) location.reload();
+        if (res.ok) {
+          location.reload();
+          return;
+        }
+        // Refused (e.g. still in use elsewhere): say why.
+        const body = await res.json().catch(() => null);
+        if (body?.message) alert(body.message);
       });
     }
   </script>

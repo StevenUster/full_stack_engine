@@ -110,6 +110,13 @@ founder's profile with the app's first admin role, and only then becomes
 `active`; a failure removes the row and the files again. Ids are
 `AUTOINCREMENT` and never reused.
 
+Starter data every customer begins with — default roles, number ranges —
+goes in `Tenancy::subdomain::<AppRole>().on_provision(|cx| async move { … })`:
+it runs on the new database (`cx.db`, with `cx.slug` / `cx.name`) after the
+migrations and the founder's profile, before the tenant becomes active. An
+error fails the signup the same way (row and files removed, slug free
+again). `TestApp::tenant` runs it too, so tests see the starter data.
+
 ## Members
 
 A tenant's `/users` is the auth module's list, detail and role change on
@@ -134,7 +141,7 @@ the tenant's database, plus:
 | `ADMIN_EMAIL` / `ADMIN_PASSWORD` | — | create the platform operator |
 
 Boot refuses an app with tenancy that also registers `auth_module::module`,
-has `on_startup` hooks (no per-tenant hook yet), or a
+has `on_startup` hooks (use `on_provision` for per-tenant starter data), or a
 `page_context("settings")` (the portal's `/settings` is the account's).
 
 ## Operating it

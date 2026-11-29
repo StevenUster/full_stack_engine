@@ -19,7 +19,7 @@ import type { SsrValue } from "fse-ssr/ssr";
 import Layout from "../../layouts/Layout.astro";
 import type { ModelFormPage } from "../../types";
 
-const { t, lang_prefix, meta, row, errors, is_new, can_edit, can_delete, actions, parent, related } =
+const { t, lang_prefix, meta, row, errors, general_errors, is_new, can_edit, can_delete, actions, parent, related } =
   ssr<ModelFormPage>();
 const title = t.models[meta.table].title ?? meta.table;
 const formErrors = t.form_errors as Record<string, SsrValue<string>>;
@@ -58,6 +58,15 @@ const inputClass =
       <p class="mb-4 text-sm text-secondary-500">{t.model_ui.read_only ?? "This entry is read-only."}</p>
     )}
 
+    {general_errors.map((code) => (
+      <div class="mb-4 px-4 py-3 rounded-lg bg-red-50 border border-red-200" role="alert">
+        <p class="text-sm font-medium text-red-700">{formErrors[code] ?? code}</p>
+      </div>
+    ))}
+    <div data-fse-delete-error hidden class="mb-4 px-4 py-3 rounded-lg bg-red-50 border border-red-200" role="alert">
+      <p class="text-sm font-medium text-red-700"></p>
+    </div>
+
     <form
       method="post"
       action={is_new ? `${lang_prefix}${meta.base_path}/create` : `${lang_prefix}${meta.base_path}/${row.id}`}
@@ -65,6 +74,7 @@ const inputClass =
     >
       <fieldset disabled={!can_edit} class="contents">
       {meta.form_columns.map((col) => (
+        <fieldset disabled={col.create_only && !is_new} class="contents">
         <div>
           <label for={col.name} class="block text-sm font-medium mb-1.5">
             {t.models[meta.table].fields[col.name] ?? col.name}
@@ -126,6 +136,7 @@ const inputClass =
             </p>
           ))}
         </div>
+        </fieldset>
       ))}
       </fieldset>
 
@@ -194,7 +205,18 @@ const inputClass =
       btn.addEventListener("click", async () => {
         if (!confirm(btn.getAttribute("data-confirm") ?? "Delete?")) return;
         const res = await fetch(btn.getAttribute("data-fse-delete") ?? "", { method: "DELETE" });
-        if (res.ok) location.href = btn.getAttribute("data-back") ?? "/";
+        if (res.ok) {
+          location.href = btn.getAttribute("data-back") ?? "/";
+          return;
+        }
+        // Refused (e.g. still in use elsewhere): say why.
+        const body = await res.json().catch(() => null);
+        const box = document.querySelector<HTMLElement>("[data-fse-delete-error]");
+        if (box && body?.message) {
+          box.querySelector("p")!.textContent = body.message;
+          box.hidden = false;
+          box.scrollIntoView({ block: "center" });
+        }
       });
     }
   </script>

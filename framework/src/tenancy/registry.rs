@@ -42,6 +42,8 @@ pub(crate) struct TenantRegistry {
     pub(crate) platform: SqlitePool,
     storage: Storage,
     schema: Option<Schema>,
+    /// The app's starter data for every new tenant (`Tenancy::on_provision`).
+    on_provision: Option<super::ProvisionFn>,
     /// Active tenants by slug. Only active tenants are ever cached; unknown
     /// slugs are not (a stream of random subdomains must not grow it).
     cache: RwLock<HashMap<String, Arc<TenantRef>>>,
@@ -91,10 +93,32 @@ impl TenantRegistry {
             platform,
             storage,
             schema,
+            on_provision: None,
             cache: RwLock::new(HashMap::new()),
             unavailable: Mutex::new(HashSet::new()),
             protocol: protocol.to_string(),
             domain: domain.to_string(),
+        }
+    }
+
+    /// The same registry, running `hook` for every new tenant.
+    pub(crate) fn with_on_provision(mut self, hook: Option<super::ProvisionFn>) -> Self {
+        self.on_provision = hook;
+        self
+    }
+
+    /// The app's `on_provision`, on a new tenant's database.
+    async fn run_on_provision(&self, pool: &SqlitePool, slug: &str, name: &str) -> AppResult<()> {
+        match &self.on_provision {
+            Some(hook) => {
+                hook(super::ProvisionCx {
+                    db: pool.clone(),
+                    slug: slug.to_string(),
+                    name: name.to_string(),
+                })
+                .await
+            }
+            None => Ok(()),
         }
     }
 
@@ -284,7 +308,7 @@ impl TenantRegistry {
         else {
             return Ok(None);
         };
-        match self.build(id, founder, role).await {
+        match self.build(id, slug, name, founder, role).await {
             Ok(()) => {
                 platform::activate_tenant(&self.platform, id).await?;
                 self.get(slug).await
@@ -310,23 +334,37 @@ impl TenantRegistry {
         .fetch_one(&self.platform)
         .await?;
         let pool = self.pool(id)?;
-        self.migrate(&pool)
-            .await
-            .map_err(|e| AppError::Internal(format!("migrating the tenant database: {e}")))?;
+        let built = async {
+            self.migrate(&pool)
+                .await
+                .map_err(|e| AppError::Internal(format!("migrating the tenant database: {e}")))?;
+            self.run_on_provision(&pool, slug, name).await
+        };
+        if let Err(err) = built.await {
+            self.discard(id).await;
+            return Err(err);
+        }
         platform::activate_tenant(&self.platform, id).await?;
         self.get(slug)
             .await?
             .ok_or_else(|| AppError::Internal("the new tenant is not active".into()))
     }
 
-    async fn build(&self, id: i64, founder: &platform::Account, role: &str) -> AppResult<()> {
+    async fn build(
+        &self,
+        id: i64,
+        slug: &str,
+        name: &str,
+        founder: &platform::Account,
+        role: &str,
+    ) -> AppResult<()> {
         let pool = self.pool(id)?;
         self.migrate(&pool)
             .await
             .map_err(|e| AppError::Internal(format!("migrating the new tenant database: {e}")))?;
         let profile = insert_profile(&pool, founder, role).await?;
         platform::add_member(&self.platform, id, founder.id, profile).await?;
-        Ok(())
+        self.run_on_provision(&pool, slug, name).await
     }
 
     /// Removes a tenant that never became active: its row (and with it any

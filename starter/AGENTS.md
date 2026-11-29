@@ -147,6 +147,10 @@ the message; cross-model mistakes fail at boot (and in `cargo test`).
 | `hooks` | you write `impl ModelHooks for X` (§3); without it all hooks are defaults |
 | `no_create` / `no_edit` / `no_delete` | drop that generated endpoint |
 | `disabled` | register metadata only — no routes (still usable as a relation/link target) |
+| `access_scope` | this model's rows are scopes grants can reach (a company) — §14 |
+| `access_scope(within = col)` | scopes inside another scope (a site of a company): a grant on the company reaches its sites — §14 |
+| `scoped_by = col` | each row belongs to one scope (`col`: NOT NULL FK to an `access_scope` model); grants reach rows through it — §14 |
+| `no_grants` | data never grants this model's permissions (an app's own role/assignment tables) — §14 |
 
 ### `#[ui(...)]` on a column
 
@@ -162,6 +166,7 @@ the message; cross-model mistakes fail at boot (and in `cargo test`).
 | `format = date\|datetime\|time\|number\|currency` | rows also carry `{col}_display`, formatted in the request's language |
 | `textarea` | multi-line input |
 | `readonly` | shown, never editable (not a form field) |
+| `create_only` | a form field when creating, read-only afterwards — never changed by an update (e.g. the company a site belongs to) |
 | `hidden` | never shown, never in JSON |
 | `private` | shown to signed-in users only — never on public pages or the public API, and not searchable/filterable/sortable there |
 
@@ -439,7 +444,7 @@ Rules:
   (takes the write lock up front — a plain `begin()` can fail with
   `SQLITE_BUSY` at its first write, which no busy timeout retries).
 - **Deleting a model's row: `delete_as::<X>(&req.db(), &current, id)`**, with
-  `current = CurrentUser::from_claims(&user.claims)`. It runs what the
+  `current = user.current()` (the `AuthUser`'s user with its grants). It runs what the
   generated delete route runs — `{base}.read`/`.write`, scope/owner/parent,
   `can_delete`, `before_delete`, `after_delete`, the `RowDeleted` event — so
   a lock or cleanup declared on the model holds here too. `X::delete` /
@@ -821,6 +826,11 @@ FrameworkApp::new()
 - After changing someone's role in your own code, issue the session with
   `auth::session_cookie_in(&req, user_id, &role).await?` (not
   `session_cookie`, whose token isn't bound to the tenant).
+- Starter data every new tenant begins with (default roles, number
+  ranges): `Tenancy::subdomain::<AppRole>().on_provision(|cx| async move {
+  seed(&cx.db).await })` — runs after the tenant's database is migrated and
+  its founder's profile exists; an error undoes the signup. `TestApp::tenant`
+  runs it too.
 - Not available with tenancy yet (boot refuses): `on_startup` hooks,
   `page_context("settings")`. `/uploads` isn't served on tenant hosts.
   Cron jobs iterate `full_stack_engine::tenancy::tenants().await?`;
@@ -838,3 +848,87 @@ let anna = app.member(&acme, "anna@acme.test", AppRole::Clerk).await;
 let res = app.get("/admin/notes").on(&acme).as_user(&anna).send().await;
 let globex = app.tenant("globex").await;   // assert it sees none of acme's rows
 ```
+
+---
+
+## 14. Grants — roles your customers define, per company or site
+
+Roles from `define_roles!` are fixed in code and hold their permissions
+everywhere. When customers configure their own roles and assign them per
+company or per site ("purchasing for company P, warehouse only at plant
+South"), keep those roles and assignments as the app's own models and give
+the framework a **grants loader**: what the signed-in user's rows grant, each
+permission with where it applies. Full design: `docs/grants.md` in the
+framework.
+
+```rust
+FrameworkApp::new()
+    .models::<AppRole>()
+    .grants(|db, user| async move { access::grants_of(&db, user.id()).await })
+    .permissions(["reports.export"])        // hand-written routes' permissions, for the catalog
+
+// src/access.rs
+pub async fn grants_of(db: &Db, user_id: i64) -> AppResult<Grants> {
+    let mut grants = Grants::new();
+    for a in find!(RoleAssignment, db, user_id == user_id).await? {
+        let reach = match (a.legal_entity_id, a.site_id) {
+            (_, Some(site)) => Reach::at::<Site>(site),
+            (Some(company), None) => Reach::at::<LegalEntity>(company),
+            (None, None) => Reach::Everywhere,
+        };
+        for p in find!(RolePermission, db, role_id == a.role_id).await? {
+            grants.allow(p.permission, reach);
+        }
+    }
+    Ok(grants)
+}
+```
+
+Models declare what a grant reaches:
+
+```rust
+#[model(access_scope)]                              // a company: rows are scopes
+pub struct LegalEntity { pub id: i64, /* ... */ }
+
+#[model(access_scope(within = legal_entity_id))]    // a site lies inside a company
+pub struct Site {
+    pub id: i64,
+    #[orm(references(LegalEntity, on_delete = restrict))]
+    #[ui(create_only)]
+    pub legal_entity_id: i64,
+    /* ... */
+}
+
+#[model(scoped_by = legal_entity_id)]               // an invoice belongs to a company
+pub struct Invoice { /* ... */ }
+```
+
+- **Reads** (list, detail, API, dropdowns, related panels) show only rows
+  inside the reach of `<base>.read`. A company grant reaches the company and
+  its sites; a site grant reaches that site only — never company-level rows.
+- **Writes** need `<base>.write` reaching the stored row (else the form is
+  read-only and the request 404s); a new or moved row may only name a scope
+  inside the write reach (`invalid_option`), and the scope dropdown offers
+  exactly those. Creating a top-level scope row (a new company) needs the
+  write grant everywhere. Nested rows and links follow their parent/owner.
+- **Unscoped models** (partners, items) belong to everyone: a permission held
+  anywhere reaches all their rows.
+- The loader runs once per request, for users whose role is neither an admin
+  (admins reach everything) nor the no-access role; nothing is cached, so a
+  revoked assignment stops on the next request. The role's own permissions
+  still count, everywhere.
+- **Never grantable by data:** `users.*`, `admin_settings.*`, `all`, and
+  models marked `#[model(no_grants)]` — mark the role/assignment tables so,
+  or anyone with a grant could hand out more.
+- **Hand-written handlers:** `user.require_permission(p)` passes when `p` is
+  held *anywhere* — filter rows yourself with
+  `user.current().allowed_ids::<LegalEntity>(&req.db(), "invoices.read").await?`
+  (`None` = everywhere, else the ids). Pass `user.current()` (not
+  `CurrentUser::from_claims`, which has no grants) to `delete_as` and hooks.
+- **A role editor** offers `web::Data<grants::Catalog>`: `groups()` (one per
+  model/feature: `base`, `table` for labels, `permissions`, `scopes`) and
+  `contains(p)` — check every stored permission against it.
+- Deleting a row other rows still point at (restrict FKs) answers 409 (the
+  form re-renders with `still_referenced`) — deactivate such rows instead.
+- Test it like any rule: insert assignments, sign in as a member, assert
+  what each scope sees and may change.

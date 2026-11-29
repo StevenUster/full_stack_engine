@@ -126,6 +126,17 @@ database fails instead of touching another tenant's data. Opt-in — apps
 without it are unchanged. See
 [tenancy](https://github.com/StevenUster/full_stack_engine/blob/main/docs/tenancy.md).
 
+## Grants
+
+When customers define their own roles and assign them per company or site,
+`.grants(loader)` takes permissions from the app's data: each one reaches
+everywhere or one row of an access scope. `#[model(access_scope)]`,
+`access_scope(within = ...)` and `scoped_by = ...` declare what a grant
+reaches; every generated list, page, dropdown and API filters by the read
+reach, and every write checks the row (old and new) against the write reach.
+Opt-in — apps without a loader are unchanged. See
+[grants](https://github.com/StevenUster/full_stack_engine/blob/main/docs/grants.md).
+
 ## Batteries
 
 Auth module (login, registration, email verification, password reset,
