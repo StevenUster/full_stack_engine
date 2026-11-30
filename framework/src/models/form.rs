@@ -384,7 +384,7 @@ mod tests {
         let f = form(&[("t", "2026-07-19T14:30")]);
         assert!(req_datetime(&f, "t", &mut errors).is_some());
         assert_eq!(opt_datetime(&f, "absent", &mut errors), Some(None));
-        assert!(errors.is_empty());
+        assert_eq!(errors, Vec::<FieldError>::new());
     }
 
     #[test]

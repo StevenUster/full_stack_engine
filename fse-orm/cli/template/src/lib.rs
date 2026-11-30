@@ -5,6 +5,10 @@
     clippy::missing_panics_doc,
     clippy::must_use_candidate
 )]
+// Model hooks are `async fn` by the trait's design, also when one needs no
+// await (clippy ≥ 1.99 flags those). `unknown_lints`: older clippy doesn't
+// know that lint yet.
+#![allow(unknown_lints, clippy::unused_async_trait_impl)]
 
 use crate::include_dir::{Dir, include_dir};
 use full_stack_engine::define_roles;

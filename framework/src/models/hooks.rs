@@ -271,7 +271,7 @@ pub trait ModelHooks: Sized + Send + Sync + 'static {
     ///
     /// `#[model(owner = col)]` and a nested model's parent filter add their
     /// own conditions on top of this one.
-    #[must_use]
+    #[must_use = "the scope only applies once the future is awaited"]
     fn scope(db: &Db, user: &CurrentUser) -> impl Future<Output = AppResult<Option<Cond>>> + Send {
         let _ = (db, user);
         async { Ok(None) }
@@ -297,7 +297,7 @@ pub trait ModelHooks: Sized + Send + Sync + 'static {
     /// Whether `user` may create rows (on top of `<base>.write`) — for a
     /// nested model, under the parent row `parent_id` (e.g. "not once the
     /// event is completed"). Also decides whether the create button shows.
-    #[must_use]
+    #[must_use = "the answer only exists once the future is awaited"]
     fn can_create(
         db: &Db,
         user: &CurrentUser,

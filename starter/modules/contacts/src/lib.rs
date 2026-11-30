@@ -6,6 +6,10 @@
 //! Handlers here can't name the app's role type, so they take
 //! `CurrentUser` and check permissions by name.
 #![deny(warnings, unused_imports, dead_code, clippy::all, clippy::pedantic)]
+// Model hooks are `async fn` by the trait's design, also when one needs no
+// await (clippy ≥ 1.99 flags those). `unknown_lints`: older clippy doesn't
+// know that lint yet.
+#![allow(unknown_lints, clippy::unused_async_trait_impl)]
 #![allow(clippy::missing_errors_doc, clippy::must_use_candidate)]
 
 use crate::include_dir::{Dir, include_dir};

@@ -557,21 +557,31 @@ fn init_sentry(settings: &Settings) -> Option<sentry::ClientInitGuard> {
 }
 
 /// Maps `tracing` severities onto Sentry: an `ERROR` event becomes an issue,
-/// `WARN` and below become breadcrumbs that give that issue context. Spans are
-/// not turned into Sentry transactions — tracing is OTLP's job here, and
-/// duplicating it would double the egress for no new information.
+/// `WARN`, `INFO` and `DEBUG` become breadcrumbs that give that issue context,
+/// `TRACE` is dropped. Spans are not turned into Sentry transactions (no
+/// `SpanLayer`) — tracing is OTLP's job here, and duplicating it would double
+/// the egress for no new information.
+///
+/// The two layers go in as a `Vec`, which the registry treats like separate
+/// `.with(...)` calls: chained with `Layer::and_then`, the breadcrumb layer's
+/// own filter swallowed every breadcrumb (the test below guards this).
 #[cfg(feature = "sentry")]
-fn sentry_tracing_layer<S>() -> sentry::integrations::tracing::SentryLayer<S>
+fn sentry_tracing_layer<S>() -> Vec<Box<dyn Layer<S> + Send + Sync>>
 where
     S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
 {
-    use sentry::integrations::tracing::EventFilter;
+    use sentry::integrations::tracing::{BreadcrumbLayer, ErrorLayer};
+    use tracing::Level;
+    use tracing_subscriber::filter::{LevelFilter, filter_fn};
 
-    sentry::integrations::tracing::layer().event_filter(|meta| match *meta.level() {
-        tracing::Level::ERROR => EventFilter::Event,
-        tracing::Level::TRACE => EventFilter::Ignore,
-        _ => EventFilter::Breadcrumb,
-    })
+    vec![
+        BreadcrumbLayer::new()
+            .with_filter(filter_fn(|meta| {
+                matches!(*meta.level(), Level::WARN | Level::INFO | Level::DEBUG)
+            }))
+            .boxed(),
+        ErrorLayer::new().with_filter(LevelFilter::ERROR).boxed(),
+    ]
 }
 
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -1136,5 +1146,55 @@ mod tests {
             traces_endpoint("https://otlp.example.com/v1/traces"),
             "https://otlp.example.com/v1/traces"
         );
+    }
+}
+
+#[cfg(all(test, feature = "sentry"))]
+mod sentry_tests {
+    use std::sync::{Arc, Mutex};
+
+    use sentry::{ClientOptions, Envelope, Hub, Transport};
+    use tracing_subscriber::layer::SubscriberExt;
+
+    /// Keeps what the client would have sent.
+    #[derive(Default)]
+    struct Captured(Mutex<Vec<Envelope>>);
+
+    impl Transport for Captured {
+        fn send_envelope(&self, envelope: Envelope) {
+            self.0.lock().unwrap().push(envelope);
+        }
+    }
+
+    #[test]
+    fn an_error_is_an_issue_and_the_levels_below_it_are_its_breadcrumbs() {
+        let transport = Arc::new(Captured::default());
+        let mut options = ClientOptions::default();
+        options.dsn = Some("https://public@sentry.invalid/1".parse().unwrap());
+        options.transport = Some(Arc::new(Arc::clone(&transport)));
+        let hub = Hub::new(Some(Arc::new(options.into())), Arc::default());
+        let subscriber = tracing_subscriber::registry().with(super::sentry_tracing_layer());
+
+        Hub::run(Arc::new(hub), || {
+            tracing::subscriber::with_default(subscriber, || {
+                tracing::trace!("trace");
+                tracing::debug!("debug");
+                tracing::info!("info");
+                tracing::warn!("warn");
+                tracing::error!("boom");
+            });
+        });
+
+        let envelopes = transport.0.lock().unwrap();
+        let events: Vec<_> = envelopes.iter().filter_map(Envelope::event).collect();
+        assert_eq!(events.len(), 1, "only the ERROR becomes an issue");
+        assert_eq!(events[0].message.as_deref(), Some("boom"));
+        let crumbs: Vec<_> = events[0]
+            .breadcrumbs
+            .values
+            .iter()
+            .map(|b| b.message.as_deref().unwrap_or_default())
+            .collect();
+        assert_eq!(crumbs, ["debug", "info", "warn"], "TRACE is dropped");
     }
 }
