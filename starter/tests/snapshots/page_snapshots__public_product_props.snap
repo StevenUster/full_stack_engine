@@ -200,6 +200,7 @@ expression: "serde_json::to_string_pretty(&props).unwrap()"
       "invalid_option": "Choose a valid option.",
       "invalid_url": "Enter a full http(s):// address.",
       "invalid_value": "Enter a valid value.",
+      "last_scope_row": "At least one is needed here, so the last one can't be deleted.",
       "not_supported": "This form has no editable fields.",
       "not_unique": "This value is already taken.",
       "required": "This field is required.",

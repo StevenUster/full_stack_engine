@@ -21,6 +21,10 @@ pub type Db = sqlx::SqlitePool;
 /// emitted code doesn't need a direct `sqlx` path).
 pub type DbResult<T> = sqlx::Result<T>;
 
+/// One database connection — what a transaction (`&mut *tx`) hands the
+/// queries running inside it.
+pub type DbConn = sqlx::SqliteConnection;
+
 /// Submitted form fields, as the urlencoded body parses: one value per name.
 pub type FormData = HashMap<String, String>;
 
@@ -118,6 +122,24 @@ pub trait ModelResource: Send + Sync {
         db: &'a Db,
         access: Access<'a>,
     ) -> BoxFuture<'a, AppResult<Option<Vec<i64>>>>;
+
+    /// `column IN (<the rows access may see>)` as a condition on another
+    /// table — `None` when the scope doesn't restrict. Generated models
+    /// answer with a subquery, so the database does the lookup however many
+    /// rows are visible; the default goes through [`Self::visible_ids`].
+    fn visible_cond<'a>(
+        &'a self,
+        db: &'a Db,
+        access: Access<'a>,
+        column: fse_orm::Col<i64>,
+    ) -> BoxFuture<'a, AppResult<Option<fse_orm::Cond>>> {
+        Box::pin(async move {
+            Ok(self
+                .visible_ids(db, access)
+                .await?
+                .map(|ids| column.in_(ids)))
+        })
+    }
 
     /// Title and relation keys of the rows `ids`, for showing them inside
     /// rows that point at them. Unscoped by design: it only ever reveals the

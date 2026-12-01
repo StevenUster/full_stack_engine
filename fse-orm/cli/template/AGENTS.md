@@ -149,7 +149,8 @@ the message; cross-model mistakes fail at boot (and in `cargo test`).
 | `disabled` | register metadata only — no routes (still usable as a relation/link target) |
 | `access_scope` | this model's rows are scopes grants can reach (a company) — §14 |
 | `access_scope(within = col)` | scopes inside another scope (a site of a company): a grant on the company reaches its sites — §14 |
-| `scoped_by = col` | each row belongs to one scope (`col`: NOT NULL FK to an `access_scope` model); grants reach rows through it — §14 |
+| `scoped_by = col` | each row belongs to one scope (`col`: NOT NULL FK to an `access_scope` model); grants reach rows through it — §14. On a nested model: the row's own scope inside its parent |
+| `scoped_through = Child` | rows belong to one or more scopes through `Child` (`parent = this, scoped_by = col`, one row per scope): visible through any, changeable through all; the create form names the first scope — §14 |
 | `no_grants` | data never grants this model's permissions (an app's own role/assignment tables) — §14 |
 
 ### `#[ui(...)]` on a column
@@ -198,7 +199,8 @@ gets the default. Decimal (`f64`) fields accept `1.5` and `1,5`.
 
 `required`, `invalid_number`, `invalid_option`, `invalid_value`,
 `invalid_datetime`, `invalid_email`, `invalid_url`, `too_short`, `too_long`,
-`too_small`, `too_large`, `not_unique`, plus any your hooks push. Texts live
+`too_small`, `too_large`, `not_unique` (plus `still_referenced` and
+`last_scope_row` for refused deletes), plus any your hooks push. Texts live
 in `form_errors.{code}` (framework provides them; add yours to the app
 locales).
 
@@ -901,6 +903,13 @@ pub struct Site {
 
 #[model(scoped_by = legal_entity_id)]               // an invoice belongs to a company
 pub struct Invoice { /* ... */ }
+
+#[model(scoped_through = ItemCompany)]              // an item several companies use
+pub struct Item { /* ... */ }
+
+#[model(parent = item_id, scoped_by = legal_entity_id, path = "companies")]
+#[orm(unique(item_id, legal_entity_id))]            // one row per company and item
+pub struct ItemCompany { /* item_id, legal_entity_id (create_only), company-specific columns */ }
 ```
 
 - **Reads** (list, detail, API, dropdowns, related panels) show only rows
@@ -911,7 +920,13 @@ pub struct Invoice { /* ... */ }
   inside the write reach (`invalid_option`), and the scope dropdown offers
   exactly those. Creating a top-level scope row (a new company) needs the
   write grant everywhere. Nested rows and links follow their parent/owner.
-- **Unscoped models** (partners, items) belong to everyone: a permission held
+- **`scoped_through`**: an item is visible when one of its company rows is
+  inside the read reach and changeable only when all are inside the write
+  reach; each company row is read/changed under its own company. Creating an
+  item names its first company (item + row in one transaction, the child's
+  other NOT NULL columns need defaults); the last company row can't be
+  deleted (409 `last_scope_row`).
+- **Unscoped models** (partners) belong to everyone: a permission held
   anywhere reaches all their rows.
 - The loader runs once per request, for users whose role is neither an admin
   (admins reach everything) nor the no-access role; nothing is cached, so a

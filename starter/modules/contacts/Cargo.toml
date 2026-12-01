@@ -8,11 +8,11 @@ description = "Example fse module: a small address book."
 publish = false
 
 [dependencies]
-full_stack_engine = { version = "14.2.1", path = "../../../framework" }
+full_stack_engine = { version = "14.3.0", path = "../../../framework" }
 # Same reason as in the app: these crates' macros expand to `::crate::` paths.
 actix-web = "4"
 serde = { version = "1", features = ["derive"] }
-fse-orm = { version = "0.6.0", path = "../../../fse-orm/runtime" }
+fse-orm = { version = "0.6.1", path = "../../../fse-orm/runtime" }
 sqlx = { version = "0.8", default-features = false }
 
 [dev-dependencies]

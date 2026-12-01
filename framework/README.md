@@ -131,7 +131,8 @@ without it are unchanged. See
 When customers define their own roles and assign them per company or site,
 `.grants(loader)` takes permissions from the app's data: each one reaches
 everywhere or one row of an access scope. `#[model(access_scope)]`,
-`access_scope(within = ...)` and `scoped_by = ...` declare what a grant
+`access_scope(within = ...)`, `scoped_by = ...` and `scoped_through = ...`
+(rows several companies share, like an item master) declare what a grant
 reaches; every generated list, page, dropdown and API filters by the read
 reach, and every write checks the row (old and new) against the write reach.
 Opt-in — apps without a loader are unchanged. See

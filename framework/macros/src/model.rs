@@ -68,6 +68,30 @@ pub fn expand(args: TokenStream, item: &syn::ItemStruct) -> syn::Result<TokenStr
         quote!()
     };
     let no_grants = opts.no_grants;
+    let scoped_through = match &opts.scoped_through {
+        Some(child) => quote!(::core::option::Option::Some(
+            <#child as ::full_stack_engine::models::Model>::TABLE
+        )),
+        None => quote!(::core::option::Option::None),
+    };
+    let scoped_child_impl = scoped_child_impl(ident, &table, &opts);
+    // Creating a row also creates its first scope row, from the parent and
+    // the scope alone: the child must allow that.
+    let through_assert = match &opts.scoped_through {
+        Some(child) if creatable && !opts.no_create => {
+            let message = format!(
+                "scoped_through: creating a {ident} also creates its first scope row — every \
+                 other NOT NULL column of that model needs a default"
+            );
+            quote! {
+                const _: () = ::core::assert!(
+                    <#child as ::full_stack_engine::grants::ScopedChild>::INSERTABLE,
+                    #message
+                );
+            }
+        }
+        _ => quote!(),
+    };
     let order_by = match &opts.order_by {
         Some((col, desc)) => quote!(::core::option::Option::Some((#col, #desc))),
         None => quote!(::core::option::Option::None),
@@ -142,6 +166,7 @@ pub fn expand(args: TokenStream, item: &syn::ItemStruct) -> syn::Result<TokenStr
                     scoped_by: #scoped_by,
                     access_scope: #access_scope,
                     no_grants: #no_grants,
+                    scoped_through: #scoped_through,
                     order_by: #order_by,
                     per_page: #per_page,
                     public_order_by: #public_order_by,
@@ -160,6 +185,8 @@ pub fn expand(args: TokenStream, item: &syn::ItemStruct) -> syn::Result<TokenStr
             }
 
             #access_scope_impl
+            #scoped_child_impl
+            #through_assert
 
             #resource_impl
 
@@ -173,6 +200,85 @@ pub fn expand(args: TokenStream, item: &syn::ItemStruct) -> syn::Result<TokenStr
             }
         };
     })
+}
+
+/// `impl ScopedChild` for a nested model with a scope of its own
+/// (`parent` + `scoped_by`) — what a parent's `scoped_through` reaches it
+/// by. `INSERTABLE`: every column but the key, parent, scope and owner can
+/// be left out of an insert; only then is `insert_first` a real insert.
+fn scoped_child_impl(ident: &syn::Ident, table: &TableDef, opts: &ModelOpts) -> TokenStream {
+    let (Some(parent), Some(scope)) = (&opts.parent, &opts.scoped_by) else {
+        return quote!();
+    };
+    let models = quote!(::full_stack_engine::models);
+    let parent_const = quote::format_ident!("{}", parent.to_uppercase());
+    let scope_const = quote::format_ident!("{}", scope.to_uppercase());
+    let parent_field = quote::format_ident!("{}", parent);
+    let scope_field = quote::format_ident!("{}", scope);
+    let filled =
+        |name: &str| name == parent || name == scope || opts.owner.as_deref() == Some(name);
+    let insertable = table
+        .columns
+        .iter()
+        .all(|c| c.primary_key || filled(&c.name) || c.nullable || c.default.is_some());
+    let body = if insertable {
+        let owner = opts.owner.as_deref().map(|o| {
+            let field = quote::format_ident!("{}", o);
+            let nullable = table.column(o).is_some_and(|c| c.nullable);
+            if nullable {
+                quote!(, #field = ::core::option::Option::Some(__user_id))
+            } else {
+                quote!(, #field = __user_id)
+            }
+        });
+        let unused = if owner.is_none() {
+            quote!(let _ = __user_id;)
+        } else {
+            quote!()
+        };
+        quote! {
+            ::std::boxed::Box::pin(async move {
+                #unused
+                ::fse_orm::insert!(
+                    #ident,
+                    &mut *__conn,
+                    #parent_field = __parent_id,
+                    #scope_field = __scope_id
+                    #owner
+                )
+                .await
+            })
+        }
+    } else {
+        quote! {
+            let _ = (__conn, __parent_id, __scope_id, __user_id);
+            ::std::boxed::Box::pin(async move {
+                ::core::result::Result::Err(::full_stack_engine::grants::not_insertable(
+                    <#ident as #models::Model>::TABLE,
+                ))
+            })
+        }
+    };
+    quote! {
+        impl ::full_stack_engine::grants::ScopedChild for #ident {
+            const PARENT: #models::Col<i64> = #ident::#parent_const;
+            const SCOPE: #models::Col<i64> = #ident::#scope_const;
+            const INSERTABLE: bool = #insertable;
+
+            fn scope_id(&self) -> i64 {
+                self.#scope_field
+            }
+
+            fn insert_first(
+                __conn: &mut #models::DbConn,
+                __parent_id: i64,
+                __scope_id: i64,
+                __user_id: i64,
+            ) -> #models::BoxFuture<'_, #models::DbResult<Self>> {
+                #body
+            }
+        }
+    }
 }
 
 /// `hooks` = the app writes `impl ModelHooks`; otherwise every hook is the
@@ -255,6 +361,8 @@ pub(crate) struct ModelOpts {
     pub(crate) access_scope: Option<Option<String>>,
     /// `no_grants` — data never grants the model's permissions.
     pub(crate) no_grants: bool,
+    /// `scoped_through = Child` — rows filed under scopes by a nested model.
+    pub(crate) scoped_through: Option<syn::Path>,
 }
 
 impl ModelOpts {
@@ -516,6 +624,8 @@ fn model_opts(args: TokenStream, table: &TableDef) -> syn::Result<ModelOpts> {
                     })?;
                 }
                 opts.access_scope = Some(within);
+            } else if meta.path.is_ident("scoped_through") {
+                opts.scoped_through = Some(meta.value()?.parse()?);
             } else if meta.path.is_ident("no_grants") {
                 opts.no_grants = true;
             } else if meta.path.is_ident("hooks") {
@@ -535,7 +645,8 @@ fn model_opts(args: TokenStream, table: &TableDef) -> syn::Result<ModelOpts> {
                     "unknown #[model(...)] key; expected permission, path, public_read, api, \
                      disabled, no_create, no_edit, no_delete, title_field, owner, parent, \
                      order_by, public_order_by, per_page, nav, public_nav, actions(...), link, \
-                     scoped_by, access_scope, access_scope(within = ...), no_grants or hooks",
+                     scoped_by, scoped_through, access_scope, access_scope(within = ...), \
+                     no_grants or hooks",
                 ));
             }
             Ok(())
@@ -549,7 +660,8 @@ fn model_opts(args: TokenStream, table: &TableDef) -> syn::Result<ModelOpts> {
             "owner and parent cannot be the same column",
         ));
     }
-    let scoped = opts.scoped_by.is_some() || opts.access_scope.is_some();
+    let scoped =
+        opts.scoped_by.is_some() || opts.access_scope.is_some() || opts.scoped_through.is_some();
     if opts.scoped_by.is_some() && opts.access_scope.is_some() {
         return Err(syn::Error::new(
             proc_macro2::Span::call_site(),
@@ -557,24 +669,34 @@ fn model_opts(args: TokenStream, table: &TableDef) -> syn::Result<ModelOpts> {
              use access_scope(within = column)",
         ));
     }
-    if scoped && opts.parent.is_some() {
+    if opts.scoped_through.is_some()
+        && (opts.scoped_by.is_some() || opts.access_scope.is_some() || opts.parent.is_some())
+    {
         return Err(syn::Error::new(
             proc_macro2::Span::call_site(),
-            "a nested model follows its parent row's scope — drop scoped_by/access_scope",
+            "scoped_through files a top-level model under the scopes of its nested rows — it \
+             goes without scoped_by, access_scope and parent",
+        ));
+    }
+    if opts.access_scope.is_some() && opts.parent.is_some() {
+        return Err(syn::Error::new(
+            proc_macro2::Span::call_site(),
+            "a nested model follows its parent row's scope — drop access_scope (a nested row \
+             with a scope of its own takes scoped_by)",
         ));
     }
     if scoped && opts.no_grants {
         return Err(syn::Error::new(
             proc_macro2::Span::call_site(),
             "a no_grants model is reached by roles in code only — it has no scope for grants; \
-             drop scoped_by/access_scope or no_grants",
+             drop scoped_by/scoped_through/access_scope or no_grants",
         ));
     }
     if opts.link.is_some() && (scoped || opts.no_grants) {
         return Err(syn::Error::new(
             proc_macro2::Span::call_site(),
-            "a link table follows its owner row — scoped_by, access_scope and no_grants go on \
-             the owner model",
+            "a link table follows its owner row — scoped_by, scoped_through, access_scope and \
+             no_grants go on the owner model",
         ));
     }
     if opts.link.is_some()
@@ -1314,9 +1436,24 @@ mod tests {
                 "either an access_scope or scoped_by",
             ),
             (
-                quote!(scoped_by = company_id, parent = parent_id),
+                quote!(access_scope, parent = parent_id),
                 scoped_struct(),
                 "a nested model follows its parent row's scope",
+            ),
+            (
+                quote!(scoped_through = Line, scoped_by = company_id),
+                scoped_struct(),
+                "goes without scoped_by, access_scope and parent",
+            ),
+            (
+                quote!(scoped_through = Line, parent = parent_id),
+                scoped_struct(),
+                "goes without scoped_by, access_scope and parent",
+            ),
+            (
+                quote!(scoped_through = Line, no_grants),
+                scoped_struct(),
+                "a no_grants model is reached by roles in code only",
             ),
             (
                 quote!(access_scope, no_grants),

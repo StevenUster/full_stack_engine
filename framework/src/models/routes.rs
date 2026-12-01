@@ -662,8 +662,9 @@ async fn delete_form<R: Role>(
     let id = required_id(&req, "id")?;
     match meta.resource.delete(&req.db(), cx.access(), id).await {
         Ok(()) => {}
-        // Still pointed at: the row's form again, with the reason.
-        Err(AppError::Conflict(_)) => {
+        // Still pointed at, or the last scope row: the row's form again,
+        // with the reason.
+        Err(AppError::Conflict(code)) => {
             let view = meta
                 .resource
                 .get(&req.db(), cx.access(), id)
@@ -676,10 +677,12 @@ async fn delete_form<R: Role>(
                 can_delete: cx.can_write && !meta.ui.no_delete && view.can_delete,
                 actions: view.actions,
             };
-            let errors = [FieldError {
-                field: "",
-                code: super::STILL_REFERENCED,
-            }];
+            let code = if code == super::LAST_SCOPE_ROW {
+                super::LAST_SCOPE_ROW
+            } else {
+                super::STILL_REFERENCED
+            };
+            let errors = [FieldError { field: "", code }];
             let mut response = render_form(&data, &req, meta, &cx, &row, &errors, mode).await?;
             *response.status_mut() = actix_web::http::StatusCode::CONFLICT;
             return Ok(response);
@@ -1014,6 +1017,18 @@ async fn render_form(
         } => (false, can_edit, can_delete, actions),
     };
     let mut meta_ctx = meta_context(meta, &cx.base_path, can_edit);
+    // `scoped_through`: a new row names its first scope row on the form
+    // (the column of the nested model, labelled under this model's table).
+    if is_new
+        && let Some(child) = meta.scope_child()
+        && let Some(column) = child.scope_column().and_then(|c| child.table.column(c))
+        && let Some(columns) = meta_ctx["form_columns"].as_array_mut()
+    {
+        let mut col = column_context(child, column);
+        col["required"] = json!(true);
+        col["create_only"] = json!(true);
+        columns.insert(0, col);
+    }
     add_relation_options(
         meta,
         &req.db(),
@@ -1140,6 +1155,9 @@ async fn add_relation_options(
         return Ok(());
     };
     let scope_column = meta.scope_column();
+    let through = meta
+        .scope_child()
+        .and_then(|child| Some((child.scope_column()?, child.scope_column_target()?)));
     for col in columns {
         if col["widget"] != "relation" {
             continue;
@@ -1147,13 +1165,15 @@ async fn add_relation_options(
         let Some(name) = col["name"].as_str().map(str::to_string) else {
             continue;
         };
-        let Some(target) = meta
+        let own = meta
             .table
             .column(&name)
             .and_then(|c| c.references.as_ref())
-            .and_then(|fk| model_by_struct(&fk.table))
-        else {
-            continue;
+            .and_then(|fk| model_by_struct(&fk.table));
+        let (target, is_scope) = match (own, through) {
+            (Some(target), _) => (target, scope_column == Some(name.as_str())),
+            (None, Some((column, target))) if column == name => (target, true),
+            _ => continue,
         };
         if !editable || (!is_new && col["create_only"] == true) {
             let current = row[&name]
@@ -1170,7 +1190,7 @@ async fn add_relation_options(
             }
             continue;
         }
-        if scope_column == Some(name.as_str())
+        if is_scope
             && let Some(ids) =
                 crate::grants::allowed(db, user, target, &meta.write_permission()).await?
         {
@@ -1434,34 +1454,38 @@ fn list_context(
     })
 }
 
+/// One column as templates see it (`meta.list_columns` / `form_columns` /
+/// `filter_columns` entries).
+fn column_context(meta: &ModelMeta, c: &fse_schema::ColumnDef) -> Value {
+    let f = meta.ui_field(&c.name).expect("every column has a UiField");
+    let relation = meta
+        .relation_for(&c.name)
+        .filter(|r| r.show)
+        .map(|r| r.field);
+    json!({
+        "name": c.name,
+        "widget": f.widget.as_str(),
+        "options": f.options.map(|options| options()),
+        "required": f.required,
+        "readonly": f.readonly,
+        "create_only": f.create_only,
+        "nullable": c.nullable,
+        "filter": f.filter.map(super::UiFilter::as_str),
+        "filter_params": f.filter.map(|kind| kind.params(&c.name)).unwrap_or_default(),
+        "format": f.format,
+        // The row key to render: the formatted `{col}_display` when the
+        // column has a `format`, else the raw column.
+        "display": if f.format.is_some() { format!("{}_display", c.name) } else { c.name.clone() },
+        "relation": relation,
+    })
+}
+
 /// The model metadata handed to templates — everything a generic page needs
 /// to render columns, forms and links. Labels are *not* resolved here;
 /// templates translate `models.{table}.fields.{column}` locale keys with a
 /// humanized fallback.
 fn meta_context(meta: &'static ModelMeta, base_path: &str, can_write: bool) -> Value {
-    let column = |c: &fse_schema::ColumnDef| -> Value {
-        let f = meta.ui_field(&c.name).expect("every column has a UiField");
-        let relation = meta
-            .relation_for(&c.name)
-            .filter(|r| r.show)
-            .map(|r| r.field);
-        json!({
-            "name": c.name,
-            "widget": f.widget.as_str(),
-            "options": f.options.map(|options| options()),
-            "required": f.required,
-            "readonly": f.readonly,
-            "create_only": f.create_only,
-            "nullable": c.nullable,
-            "filter": f.filter.map(super::UiFilter::as_str),
-            "filter_params": f.filter.map(|kind| kind.params(&c.name)).unwrap_or_default(),
-            "format": f.format,
-            // The row key to render: the formatted `{col}_display` when the
-            // column has a `format`, else the raw column.
-            "display": if f.format.is_some() { format!("{}_display", c.name) } else { c.name.clone() },
-            "relation": relation,
-        })
-    };
+    let column = |c: &fse_schema::ColumnDef| column_context(meta, c);
     // List columns, plus the foreign key of every `#[ui(list)]` relation
     // (rendered as the related row's title).
     let mut list_columns: Vec<&fse_schema::ColumnDef> = meta.list_columns();
@@ -1545,6 +1569,16 @@ fn form_values(meta: &ModelMeta, form: &FormData) -> Value {
         let value = form.get(&c.name).map_or("", String::as_str);
         obj.insert(c.name.clone(), json!(value));
     }
+    // A `scoped_through` row's first scope: a number, so the select shows
+    // the submitted option again.
+    if let Some(name) = meta.scope_child().and_then(ModelMeta::scope_column) {
+        let value = form.get(name).map_or("", String::as_str);
+        let value = value
+            .trim()
+            .parse::<i64>()
+            .map_or_else(|_| json!(value), |id| json!(id));
+        obj.insert(name.to_string(), value);
+    }
     Value::Object(obj)
 }
 
@@ -1563,6 +1597,9 @@ fn default_row(meta: &ModelMeta) -> Value {
             Some(DefaultValue::Now) | None => Value::Null,
         };
         obj.insert(c.name.clone(), value);
+    }
+    if let Some(name) = meta.scope_child().and_then(ModelMeta::scope_column) {
+        obj.insert(name.to_string(), Value::Null);
     }
     Value::Object(obj)
 }

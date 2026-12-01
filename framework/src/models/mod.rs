@@ -233,14 +233,14 @@ fn humanize(table: &str) -> String {
 
 pub use hooks::{Access, ActionCx, CurrentUser, ModelHooks, Ref, RowView, SaveCx};
 pub use resource::{
-    Db, DbResult, FieldError, FormData, FormErrors, LinkResource, ListQuery, ListResult,
+    Db, DbConn, DbResult, FieldError, FormData, FormErrors, LinkResource, ListQuery, ListResult,
     ModelResource, and_opt,
 };
 
 // Re-exported under stable framework paths for the code `#[model]` emits and
 // for hook implementations (scopes are `Cond`s).
 pub use crate::error::{AppError, AppResult};
-pub use fse_orm::Cond;
+pub use fse_orm::{Col, Cond};
 
 // Re-exported under stable framework paths for the code `#[model]` emits.
 pub use futures::future::BoxFuture;
@@ -301,6 +301,9 @@ pub struct UiModel {
     /// `no_grants` — data never grants this model's permissions; only roles
     /// in code reach it.
     pub no_grants: bool,
+    /// `scoped_through = ItemCompany` — the table of the nested model whose
+    /// rows file this one under one or more scopes (see [`crate::grants`]).
+    pub scoped_through: Option<&'static str>,
     /// `order_by = "-date"` — the list's default order: column, descending.
     pub order_by: Option<(&'static str, bool)>,
     /// `per_page = 25` — the list's default page size.
@@ -717,6 +720,41 @@ pub async fn visible_parent_ids(
     meta.resource.visible_ids(db, Access::user(user)).await
 }
 
+/// For the code `#[model]` emits: [`visible_parent_ids`] as a condition on
+/// the nested model's parent column `column` — `None` = no restriction.
+/// Under a `scoped_through` parent (an item master that can be large) it is
+/// a subquery the database resolves; under any other parent exactly
+/// `column IN (visible_parent_ids)`. Not part of the public API.
+///
+/// # Errors
+///
+/// Database errors from the parent's scope query.
+#[doc(hidden)]
+pub async fn visible_parent_cond(
+    db: &Db,
+    user: &CurrentUser,
+    parent: &str,
+    column: Col<i64>,
+) -> AppResult<Option<Cond>> {
+    let Some(meta) = model_by_struct(parent) else {
+        return Ok(Some(column.in_(Vec::new())));
+    };
+    if !user.has_permission(&meta.read_permission()) {
+        return Ok(Some(column.in_(Vec::new())));
+    }
+    if meta.ui.scoped_through.is_some() {
+        return meta
+            .resource
+            .visible_cond(db, Access::user(user), column)
+            .await;
+    }
+    Ok(meta
+        .resource
+        .visible_ids(db, Access::user(user))
+        .await?
+        .map(|ids| column.in_(ids)))
+}
+
 fn registered(table: &str) -> AppResult<&'static ModelMeta> {
     model(table)
         .ok_or_else(|| AppError::Internal(format!("`{table}` is not a registered #[model]")))
@@ -736,6 +774,22 @@ pub async fn grant_read_ids(
         return Ok(None);
     };
     crate::grants::allowed(db, user, scope, &meta.read_permission()).await
+}
+
+/// For the code `#[model]` emits: the scope rows (by id) whose rows of
+/// `table` the user may change — `None` = no restriction. Not part of the
+/// public API.
+#[doc(hidden)]
+pub async fn grant_write_ids(
+    db: &Db,
+    user: &CurrentUser,
+    table: &str,
+) -> AppResult<Option<std::sync::Arc<[i64]>>> {
+    let meta = registered(table)?;
+    let Some(scope) = meta.grant_scope() else {
+        return Ok(None);
+    };
+    crate::grants::allowed(db, user, scope, &meta.write_permission()).await
 }
 
 /// For the code `#[model]` emits: whether the user's write reach on
@@ -781,13 +835,30 @@ pub async fn grant_can_create(
 ) -> AppResult<bool> {
     let meta = registered(table)?;
     if let Some(parent) = meta.parent() {
-        return match parent_id {
-            Some(pid) => parent.resource.grant_writable(db, user, pid).await,
-            None => Ok(true),
-        };
+        if meta.ui.scoped_by.is_none() {
+            return match parent_id {
+                Some(pid) => parent.resource.grant_writable(db, user, pid).await,
+                None => Ok(true),
+            };
+        }
+        // A row with a scope of its own (a company's part of an item): under
+        // a parent the user can see, filed under a scope of the write reach.
+        if let Some(pid) = parent_id
+            && parent
+                .resource
+                .get(db, Access::user(user), pid)
+                .await?
+                .is_none()
+        {
+            return Ok(false);
+        }
     }
     let write = meta.write_permission();
-    Ok(match meta.scope_column_target() {
+    // `scoped_through`: the first scope row is chosen on the create form.
+    let target = meta
+        .scope_column_target()
+        .or_else(|| meta.scope_child().and_then(ModelMeta::scope_column_target));
+    Ok(match target {
         // A row filed under a scope: some scope inside the reach.
         Some(target) => crate::grants::allowed(db, user, target, &write)
             .await?
@@ -817,6 +888,46 @@ pub async fn grant_scope_ref(
     };
     let ids = crate::grants::allowed(db, user, target, &meta.write_permission()).await?;
     Ok(ids.map(|ids| ids.binary_search(&value).is_ok()))
+}
+
+/// For the code `#[model]` emits: whether a new `scoped_through` row of
+/// `table` may be filed under scope row `value` — inside the write reach,
+/// or with an unrestricted reach a row the user may read. Not part of the
+/// public API.
+///
+/// # Errors
+///
+/// Database errors.
+#[doc(hidden)]
+pub async fn grant_through_ref(
+    db: &Db,
+    user: &CurrentUser,
+    table: &str,
+    value: i64,
+) -> AppResult<bool> {
+    let meta = registered(table)?;
+    let Some(target) = meta.scope_child().and_then(ModelMeta::scope_column_target) else {
+        return Ok(true);
+    };
+    match crate::grants::allowed(db, user, target, &meta.write_permission()).await? {
+        Some(ids) => Ok(ids.binary_search(&value).is_ok()),
+        None => ref_visible(db, user, &target.table.struct_name, value).await,
+    }
+}
+
+/// For the code `#[model]` emits: whether the rows of `table` file their
+/// parent under its scopes (`scoped_through`) — then its last one can't be
+/// deleted. Not part of the public API.
+///
+/// # Errors
+///
+/// `table` isn't a registered model.
+#[doc(hidden)]
+pub fn guards_last_scope_row(table: &str) -> AppResult<bool> {
+    let meta = registered(table)?;
+    Ok(meta
+        .parent()
+        .is_some_and(|p| p.ui.scoped_through == Some(meta.table.name.as_str())))
 }
 
 /// For the code `#[model]` emits: whether another row still points at row
@@ -877,6 +988,11 @@ pub fn delete_error(err: sqlx::Error) -> AppError {
 /// The [`AppError::Conflict`] message (and form error code) of a delete
 /// refused because other rows still point at the row.
 pub const STILL_REFERENCED: &str = "still_referenced";
+
+/// The [`AppError::Conflict`] message (and form error code) of a delete
+/// refused because the row is the last one filing its parent under a scope
+/// (`scoped_through`): a parent always keeps at least one.
+pub const LAST_SCOPE_ROW: &str = "last_scope_row";
 
 /// Checks what no single `#[model]` expansion can see: that parents,
 /// shown relations and link ends name registered models, that nesting is
@@ -1063,6 +1179,28 @@ fn check_grants(m: &'static ModelMeta, models: &'static [ModelMeta], problems: &
             }
         }
     }
+    if let Some(through) = m.ui.scoped_through {
+        match m.scope_child() {
+            Some(child)
+                if child.parent().is_some_and(|p| std::ptr::eq(p, m))
+                    && child.ui.scoped_by.is_some() =>
+            {
+                if let Some(column) = child.scope_column()
+                    && m.table.column(column).is_some()
+                {
+                    problems.push(format!(
+                        "{name}: has a column `{column}` of its own, but the create form of \
+                         scoped_through = {} uses that name for the first scope — rename one",
+                        child.table.struct_name
+                    ));
+                }
+            }
+            _ => problems.push(format!(
+                "{name}: scoped_through `{through}` must be a model nested under {name} with \
+                 #[model(parent = ..., scoped_by = ...)]"
+            )),
+        }
+    }
     if let Some(parent) = m.parent()
         && parent.grant_scope().is_some()
         && m.ui.permission.is_some()
@@ -1128,7 +1266,17 @@ impl ModelMeta {
         if self.ui.access_scope.is_some() {
             return Some(self);
         }
+        if let Some(child) = self.scope_child() {
+            return child.grant_scope();
+        }
         self.target_of(self.ui.scoped_by?)
+    }
+
+    /// For `scoped_through = Child`: the nested model whose rows file this
+    /// one under its scopes.
+    #[must_use]
+    pub fn scope_child(&self) -> Option<&'static ModelMeta> {
+        model(self.ui.scoped_through?)
     }
 
     /// For an `access_scope(within = col)`: the scope its rows lie inside.
@@ -1408,6 +1556,7 @@ mod tests {
         scoped_by: None,
         access_scope: None,
         no_grants: false,
+        scoped_through: None,
         order_by: None,
         per_page: None,
         public_order_by: None,

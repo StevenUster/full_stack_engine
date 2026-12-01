@@ -32,9 +32,9 @@ pub fn emit(
     let get = emit_get(ident);
     let get_by_public = emit_get_by_public(ident, opts, cols);
     let refs = emit_refs(ident, table, cols, title_field);
-    let create = emit_write(ident, cols, Write::Create, creatable);
-    let update = emit_write(ident, cols, Write::Update, true);
-    let delete = emit_delete(ident);
+    let create = emit_write(ident, table, opts, cols, Write::Create, creatable);
+    let update = emit_write(ident, table, opts, cols, Write::Update, true);
+    let delete = emit_delete(ident, opts);
     let act = emit_act(ident, opts);
     let grant_methods = emit_grant_methods(ident, opts);
     let models = quote!(::full_stack_engine::models);
@@ -63,6 +63,22 @@ pub fn emit(
                 #models::AppResult<::core::option::Option<::std::vec::Vec<i64>>>,
             > {
                 ::std::boxed::Box::pin(__fse_visible_ids(db, __access))
+            }
+
+            fn visible_cond<'a>(
+                &'a self,
+                db: &'a #models::Db,
+                __access: #models::Access<'a>,
+                __column: #models::Col<i64>,
+            ) -> #models::BoxFuture<
+                'a,
+                #models::AppResult<::core::option::Option<#models::Cond>>,
+            > {
+                ::std::boxed::Box::pin(async move {
+                    ::core::result::Result::Ok(__fse_scope(db, __access).await?.map(|__c| {
+                        __column.in_query(#ident::find().filter(__c).column(#ident::ID))
+                    }))
+                })
             }
 
             fn in_nav(&self, __user: &#models::CurrentUser) -> bool {
@@ -98,7 +114,10 @@ pub fn emit(
 /// inside another) — models without either keep the trait defaults.
 fn emit_grant_methods(ident: &syn::Ident, opts: &ModelOpts) -> TokenStream {
     let models = quote!(::full_stack_engine::models);
-    let scoped = opts.scoped_by.is_some() || opts.access_scope.is_some() || opts.parent.is_some();
+    let scoped = opts.scoped_by.is_some()
+        || opts.access_scope.is_some()
+        || opts.parent.is_some()
+        || opts.scoped_through.is_some();
     let writable = if scoped {
         quote! {
             fn grant_writable<'a>(
@@ -239,20 +258,65 @@ fn emit_scope(ident: &syn::Ident, opts: &ModelOpts, cols: &[ColInfo]) -> TokenSt
         (None, Some(_)) => Some("id"),
         (None, None) => None,
     };
-    let grant = grant_col.map(|col| {
-        let cid = col_const(col);
-        quote! {
+    let through = opts.scoped_through.as_ref().map(|child| {
+        (
+            child,
+            quote!(<#child as ::full_stack_engine::grants::ScopedChild>),
+        )
+    });
+    let grant = if let Some((child, sc)) = &through {
+        // Rows filed under a scope of the read reach by one of their scope
+        // rows — a subquery, however many rows that is.
+        Some(quote! {
             if let ::core::option::Option::Some(__ids) =
                 #models::grant_read_ids(db, __user, <#ident>::TABLE).await?
             {
-                __cond = #models::and_opt(__cond, #ident::#cid.in_(__ids.iter().copied()));
+                __cond = #models::and_opt(
+                    __cond,
+                    #ident::ID.in_query(
+                        #child::find()
+                            .filter(#sc::SCOPE.in_(__ids.iter().copied()))
+                            .column(#sc::PARENT),
+                    ),
+                );
             }
-        }
-    });
+        })
+    } else {
+        grant_col.map(|col| {
+            let cid = col_const(col);
+            quote! {
+                if let ::core::option::Option::Some(__ids) =
+                    #models::grant_read_ids(db, __user, <#ident>::TABLE).await?
+                {
+                    __cond = #models::and_opt(__cond, #ident::#cid.in_(__ids.iter().copied()));
+                }
+            }
+        })
+    };
     let parent_col = cols.iter().find(|c| c.is_parent);
     let writable = if let Some(col) = grant_col {
         let fid = field_ident(col);
         quote!(#models::grant_allows(db, __user, <#ident>::TABLE, __row.#fid).await)
+    } else if let Some((child, sc)) = &through {
+        // Shared by every scope it is filed under: each of them must lie
+        // inside the write reach.
+        quote! {
+            match #models::grant_write_ids(db, __user, <#ident>::TABLE).await? {
+                ::core::option::Option::None => ::core::result::Result::Ok(true),
+                ::core::option::Option::Some(__ids) => {
+                    let __scopes = #child::find()
+                        .filter(#sc::PARENT.eq(__row.id))
+                        .fetch_all(db)
+                        .await?;
+                    ::core::result::Result::Ok(
+                        !__scopes.is_empty()
+                            && __scopes
+                                .iter()
+                                .all(|__s| __ids.binary_search(&#sc::scope_id(__s)).is_ok()),
+                    )
+                }
+            }
+        }
     } else if let Some(c) = parent_col {
         let fid = field_ident(&c.def.name);
         quote!(#models::grant_parent_writable(db, __user, <#ident>::TABLE, __row.#fid).await)
@@ -262,7 +326,7 @@ fn emit_scope(ident: &syn::Ident, opts: &ModelOpts, cols: &[ColInfo]) -> TokenSt
             ::core::result::Result::Ok(true)
         }
     };
-    let can_create = if grant_col.is_some() || parent_col.is_some() {
+    let can_create = if grant_col.is_some() || parent_col.is_some() || through.is_some() {
         quote!(#models::grant_can_create(db, __user, <#ident>::TABLE, __parent_id).await)
     } else {
         quote! {
@@ -277,10 +341,10 @@ fn emit_scope(ident: &syn::Ident, opts: &ModelOpts, cols: &[ColInfo]) -> TokenSt
         let target = c.references().expect("parent is a foreign key");
         quote! {
             if let ::core::option::Option::Some(__user) = __access.user {
-                if let ::core::option::Option::Some(__ids) =
-                    #models::visible_parent_ids(db, __user, #target).await?
+                if let ::core::option::Option::Some(__c) =
+                    #models::visible_parent_cond(db, __user, #target, #ident::#cid).await?
                 {
-                    __cond = #models::and_opt(__cond, #ident::#cid.in_(__ids));
+                    __cond = #models::and_opt(__cond, __c);
                 }
             }
             if let ::core::option::Option::Some(__pid) = __access.parent_id {
@@ -845,7 +909,14 @@ enum Write {
 /// declarative validation, foreign-key visibility, unique pre-checks — then
 /// the checked `insert!` / `update!` with the typed values and `after_save`.
 #[allow(clippy::too_many_lines)]
-fn emit_write(ident: &syn::Ident, cols: &[ColInfo], kind: Write, possible: bool) -> TokenStream {
+fn emit_write(
+    ident: &syn::Ident,
+    table: &TableDef,
+    opts: &ModelOpts,
+    cols: &[ColInfo],
+    kind: Write,
+    possible: bool,
+) -> TokenStream {
     // `create_only` columns are set once: an update neither reads nor
     // writes them.
     let form_cols: Vec<&ColInfo> = cols
@@ -915,6 +986,31 @@ fn emit_write(ident: &syn::Ident, cols: &[ColInfo], kind: Write, possible: bool)
         .filter(|c| c.def.unique && !c.orm_text && !c.def.json)
         .map(|c| unique_check(ident, c, kind))
         .collect();
+    let scope_unique = scope_row_unique_check(ident, table, opts, &form_cols, kind);
+    // `scoped_through`: the create form names the first scope row.
+    let through = match (&opts.scoped_through, kind) {
+        (Some(child), Write::Create) => Some((
+            child,
+            quote!(<#child as ::full_stack_engine::grants::ScopedChild>),
+        )),
+        _ => None,
+    };
+    let through_parse = through.as_ref().map(|(_, sc)| {
+        quote! {
+            let __through_name: &'static str = #sc::SCOPE.name();
+            let __through_scope = #models::form::req_parse::<i64>(
+                __form,
+                __through_name,
+                "invalid_option",
+                &mut __errors,
+            );
+            if let ::core::option::Option::Some(__x) = __through_scope {
+                if !#models::grant_through_ref(db, __user, __table, __x).await? {
+                    #models::form::push_error(&mut __errors, __through_name, "invalid_option");
+                }
+            }
+        }
+    });
     let slug_fills: Vec<TokenStream> = form_cols
         .iter()
         .filter_map(|c| {
@@ -1019,8 +1115,34 @@ fn emit_write(ident: &syn::Ident, cols: &[ColInfo], kind: Write, possible: bool)
         ),
     };
 
-    let tail = match kind {
-        Write::Create => quote! {
+    let tail = match (kind, &through) {
+        (Write::Create, Some((child, sc))) => quote! {
+            // The row and its first scope row, both or neither. Nothing in
+            // here touches the pool: the transaction holds the write lock.
+            let __scope_id = __through_scope.unwrap();
+            let mut __tx = ::fse_orm::begin_immediate(db).await?;
+            let __row = ::fse_orm::insert!(#ident, &mut *__tx, #(#assigns),*).await?;
+            let __first = #sc::insert_first(&mut *__tx, __row.id, __scope_id, __user.id()).await?;
+            __tx.commit().await?;
+            #hooks::after_save(&__row, db, __user, true).await?;
+            ::full_stack_engine::events::emit(db, &::full_stack_engine::events::RowSaved {
+                table: <#ident>::TABLE,
+                id: __row.id,
+                created: true,
+                user_id: __user.id(),
+            })
+            .await?;
+            <#child as #models::ModelHooks>::after_save(&__first, db, __user, true).await?;
+            ::full_stack_engine::events::emit(db, &::full_stack_engine::events::RowSaved {
+                table: <#child as #models::Model>::TABLE,
+                id: __first.id,
+                created: true,
+                user_id: __user.id(),
+            })
+            .await?;
+            ::core::result::Result::Ok(::core::result::Result::Ok(__row.id))
+        },
+        (Write::Create, None) => quote! {
             let __row = ::fse_orm::insert!(#ident, db, #(#assigns),*).await?;
             #hooks::after_save(&__row, db, __user, true).await?;
             ::full_stack_engine::events::emit(db, &::full_stack_engine::events::RowSaved {
@@ -1032,7 +1154,7 @@ fn emit_write(ident: &syn::Ident, cols: &[ColInfo], kind: Write, possible: bool)
             .await?;
             ::core::result::Result::Ok(::core::result::Result::Ok(__row.id))
         },
-        Write::Update => quote! {
+        (Write::Update, _) => quote! {
             ::fse_orm::update!(#ident, db, id == __id; #(#assigns),*).await?;
             let __row = #ident::fetch(db, __id).await?.ok_or_else(__fse_not_found)?;
             #hooks::after_save(&__row, db, __user, false).await?;
@@ -1072,7 +1194,9 @@ fn emit_write(ident: &syn::Ident, cols: &[ColInfo], kind: Write, possible: bool)
                 let __table: &'static str = <#ident>::TABLE;
                 #(#parse_stmts)*
                 #(#checks)*
+                #through_parse
                 #(#unique_checks)*
+                #scope_unique
                 if !__errors.is_empty() {
                     return ::core::result::Result::Ok(::core::result::Result::Err(__errors));
                 }
@@ -1251,6 +1375,49 @@ fn opt_f64(v: Option<f64>) -> TokenStream {
     }
 }
 
+/// A scope row (`parent` + `scoped_by`) with `#[orm(unique(parent, scope))]`:
+/// the same scope twice under one parent is a `not_unique` error on the
+/// scope field, not a constraint violation.
+fn scope_row_unique_check(
+    ident: &syn::Ident,
+    table: &TableDef,
+    opts: &ModelOpts,
+    form_cols: &[&ColInfo],
+    kind: Write,
+) -> TokenStream {
+    let (Some(parent), Some(scope)) = (&opts.parent, &opts.scoped_by) else {
+        return quote!();
+    };
+    let declared = table
+        .composite_uniques
+        .iter()
+        .any(|u| u.len() == 2 && u.contains(parent) && u.contains(scope));
+    if !declared || !form_cols.iter().any(|c| &c.def.name == scope) {
+        return quote!();
+    }
+    let var = format_ident!("__v_{}", scope);
+    let (pc, sc) = (col_const(parent), col_const(scope));
+    let pf = field_ident(parent);
+    let (parent_id, other) = match kind {
+        Write::Create => (quote!(__parent_id), quote!(true)),
+        Write::Update => (quote!(__stored.#pf), quote!(__other.id != __id)),
+    };
+    quote! {
+        if let ::core::option::Option::Some(__x) = #var {
+            if let ::core::option::Option::Some(__other) = #ident::find()
+                .filter(#ident::#pc.eq(#parent_id))
+                .filter(#ident::#sc.eq(__x))
+                .fetch_optional(db)
+                .await?
+            {
+                if #other {
+                    ::full_stack_engine::models::form::push_error(&mut __errors, #scope, "not_unique");
+                }
+            }
+        }
+    }
+}
+
 /// Pre-check a unique column so a duplicate becomes a `not_unique` field
 /// error on the re-rendered form instead of a raw constraint violation.
 /// Updates exclude the row being edited.
@@ -1285,9 +1452,58 @@ fn unique_check(ident: &syn::Ident, c: &ColInfo, kind: Write) -> TokenStream {
     }
 }
 
-fn emit_delete(ident: &syn::Ident) -> TokenStream {
+fn emit_delete(ident: &syn::Ident, opts: &ModelOpts) -> TokenStream {
     let models = quote!(::full_stack_engine::models);
     let hooks = quote!(<#ident as #models::ModelHooks>);
+    // A scope row whose parent is `scoped_through`: its parent keeps at
+    // least one — checked up front, and again inside the deleting
+    // transaction so two concurrent deletes can't both pass.
+    let (guard, remove) = match (&opts.parent, &opts.scoped_by) {
+        (Some(parent), Some(_)) => {
+            let pc = col_const(parent);
+            let pf = field_ident(parent);
+            let last = quote! {
+                return ::core::result::Result::Err(#models::AppError::Conflict(
+                    #models::LAST_SCOPE_ROW.to_string(),
+                ));
+            };
+            (
+                quote! {
+                    let __guarded = #models::guards_last_scope_row(<#ident>::TABLE)?;
+                    if __guarded
+                        && #ident::find()
+                            .filter(#ident::#pc.eq(__stored.#pf))
+                            .count(db)
+                            .await?
+                            <= 1
+                    {
+                        #last
+                    }
+                },
+                quote! {
+                    if __guarded {
+                        let mut __tx = ::fse_orm::begin_immediate(db).await?;
+                        if #ident::find()
+                            .filter(#ident::#pc.eq(__stored.#pf))
+                            .count(&mut *__tx)
+                            .await?
+                            <= 1
+                        {
+                            #last
+                        }
+                        #ident::delete(&mut *__tx, id).await.map_err(#models::delete_error)?;
+                        __tx.commit().await?;
+                    } else {
+                        #ident::delete(db, id).await.map_err(#models::delete_error)?;
+                    }
+                },
+            )
+        }
+        _ => (
+            quote!(),
+            quote!(#ident::delete(db, id).await.map_err(#models::delete_error)?;),
+        ),
+    };
     quote! {
         fn delete<'a>(
             &'a self,
@@ -1308,6 +1524,7 @@ fn emit_delete(ident: &syn::Ident) -> TokenStream {
                 {
                     return ::core::result::Result::Err(#models::AppError::NoAuth);
                 }
+                #guard
                 // `before_delete` may remove what points at the row (rows a
                 // restrict key protects until then); whatever still does
                 // after it refuses the delete with a conflict, not a 500.
@@ -1317,7 +1534,7 @@ fn emit_delete(ident: &syn::Ident) -> TokenStream {
                         #models::STILL_REFERENCED.to_string(),
                     ));
                 }
-                #ident::delete(db, id).await.map_err(#models::delete_error)?;
+                #remove
                 #hooks::after_delete(__stored, db, __user).await?;
                 ::full_stack_engine::events::emit(db, &::full_stack_engine::events::RowDeleted {
                     table: <#ident>::TABLE,

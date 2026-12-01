@@ -39,7 +39,8 @@
     "too_long": "Zu lang.",
     "too_small": "Zu klein.",
     "too_large": "Zu groß.",
-    "still_referenced": "Dieser Eintrag wird noch an anderer Stelle verwendet und kann deshalb nicht gelöscht werden."
+    "still_referenced": "Dieser Eintrag wird noch an anderer Stelle verwendet und kann deshalb nicht gelöscht werden.",
+    "last_scope_row": "Hier ist mindestens ein Eintrag nötig – der letzte kann deshalb nicht gelöscht werden."
   },
   "login": {
     "title": "Anmelden",

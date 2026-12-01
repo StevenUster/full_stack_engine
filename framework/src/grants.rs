@@ -38,7 +38,15 @@
 //!   invoice of a company). Reads show only rows inside the user's reach for
 //!   `<base>.read`; changing a row needs `<base>.write` reaching it; a new or
 //!   moved row may only name a scope inside that reach.
-//! - Models without either (partners, items) belong to everyone in the
+//! - `#[model(scoped_through = ItemCompany)]` — rows that belong to one or
+//!   more scopes (an item several companies use), through a nested model
+//!   `#[model(parent = item_id, scoped_by = company_id)]` holding one row
+//!   per scope (the company's part of the item). A row is visible when one
+//!   of its scope rows is inside the read reach, changeable when all of
+//!   them are inside the write reach; the create form names the first
+//!   scope, and the last scope row of a row can't be deleted. Each scope
+//!   row is read and changed under its own scope.
+//! - Models without any of these (partners) belong to everyone in the
 //!   app: a permission held anywhere reaches all of their rows.
 //! - `#[model(no_grants)]` — never granted by data (the app's own role and
 //!   assignment tables): only roles in code reach them.
@@ -61,6 +69,52 @@ use crate::roles::entry_grants;
 /// Implemented by `#[model(access_scope)]` for models whose rows are scopes
 /// a grant can reach — see [`Reach::at`].
 pub trait AccessScope: models::Model {}
+
+/// Implemented by `#[model(parent = .., scoped_by = ..)]`: a nested model
+/// whose rows each file the parent row under one scope. The parent names it
+/// with `#[model(scoped_through = ...)]`; the code `#[model]` emits for the
+/// parent reaches the child's columns through this trait.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` can't file another model under scopes",
+    label = "scoped_through names this model",
+    note = "give it #[model(parent = <its parent column>, scoped_by = <its scope column>)]"
+)]
+pub trait ScopedChild: models::Model + Sized {
+    /// The column naming the parent row.
+    const PARENT: fse_orm::Col<i64>;
+    /// The column naming the scope row.
+    const SCOPE: fse_orm::Col<i64>;
+    /// Whether a row can be inserted from the parent and the scope alone
+    /// (every other column is nullable or has a default) — what creating
+    /// the parent with its first scope row needs.
+    const INSERTABLE: bool;
+
+    /// The scope this row files its parent under.
+    fn scope_id(&self) -> i64;
+
+    /// Inserts the first scope row of a new parent row, inside the parent's
+    /// create transaction. Not part of the public API.
+    #[doc(hidden)]
+    fn insert_first(
+        conn: &mut models::DbConn,
+        parent_id: i64,
+        scope_id: i64,
+        user_id: i64,
+    ) -> BoxFuture<'_, models::DbResult<Self>>;
+}
+
+/// `insert_first` of a scope row model that can't be inserted from the
+/// parent and the scope alone. A `scoped_through` parent refuses to compile
+/// against such a model, so this only answers a direct call. Not part of
+/// the public API.
+#[doc(hidden)]
+#[must_use]
+pub fn not_insertable(table: &str) -> sqlx::Error {
+    sqlx::Error::Protocol(format!(
+        "`{table}` has NOT NULL columns without a default: a row can't be inserted from its \
+         parent and scope alone"
+    ))
+}
 
 /// Where a grant applies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -392,22 +446,32 @@ impl Catalog {
                 })
         };
         let mut groups: Vec<PermissionGroup> = Vec::new();
-        for m in models::registered_models() {
-            if m.ui.disabled || m.ui.no_grants {
-                continue;
-            }
+        // A group is named after the model that owns its permission base —
+        // the parent, not a nested model whose table happens to sort first
+        // (`item_companies` < `items`) — and lists the scopes of all of its
+        // models.
+        let grantable_models = models::registered_models()
+            .iter()
+            .filter(|m| !m.ui.disabled && !m.ui.no_grants);
+        let (owners, nested): (Vec<_>, Vec<_>) =
+            grantable_models.partition(|m| m.parent().is_none() || m.ui.permission.is_some());
+        for m in owners.into_iter().chain(nested) {
             let base = m.permission_base().to_string();
-            if groups.iter().any(|g| g.base == base) {
+            let scope = m.grant_scope().map(|s| s.table.name.clone());
+            if let Some(group) = groups.iter_mut().find(|g| g.base == base) {
+                if let Some(scope) = scope
+                    && !group.scopes.contains(&scope)
+                {
+                    group.scopes.push(scope);
+                    group.scopes.sort();
+                }
                 continue;
             }
             groups.push(PermissionGroup {
                 permissions: vec![m.read_permission(), m.write_permission()],
                 table: Some(m.table.name.clone()),
                 module: module_package(m.krate),
-                scopes: m
-                    .grant_scope()
-                    .map(|s| vec![s.table.name.clone()])
-                    .unwrap_or_default(),
+                scopes: scope.into_iter().collect(),
                 base,
             });
         }

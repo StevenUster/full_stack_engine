@@ -39,7 +39,8 @@
     "too_long": "Too long.",
     "too_small": "Too small.",
     "too_large": "Too large.",
-    "still_referenced": "This entry is still in use elsewhere, so it can't be deleted."
+    "still_referenced": "This entry is still in use elsewhere, so it can't be deleted.",
+    "last_scope_row": "At least one is needed here, so the last one can't be deleted."
   },
   "login": {
     "title": "Login",
