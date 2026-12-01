@@ -349,7 +349,7 @@ dependencies = [
 
 [[package]]
 name = "fse-orm"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "fse-orm-macros",
  "serde",
@@ -359,7 +359,7 @@ dependencies = [
 
 [[package]]
 name = "fse-orm-macros"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "fse-schema",
  "proc-macro2",
@@ -370,7 +370,7 @@ dependencies = [
 
 [[package]]
 name = "fse-schema"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "quote",
  "serde",
@@ -1476,7 +1476,7 @@ dependencies = [
 
 [[package]]
 name = "tests-app"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "chrono",
  "fse-orm",
@@ -1489,7 +1489,7 @@ dependencies = [
 
 [[package]]
 name = "tests-ext"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "fse-orm",
  "fse-schema",

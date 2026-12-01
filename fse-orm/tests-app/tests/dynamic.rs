@@ -269,3 +269,117 @@ async fn unfiltered_writes_need_all_rows() {
         .unwrap();
     assert_eq!(deleted, 3);
 }
+
+/// `col IN (SELECT …)`: the subquery keeps its filters' binds in textual
+/// order between the outer query's, and composes with `or`, `count`,
+/// pagination and the write builders like any other condition.
+#[tokio::test]
+async fn subquery_conditions() {
+    let db = setup().await;
+    // A second event whose only product is a cheap published one.
+    let market = insert!(Event, &db, name = "Market".to_string())
+        .await
+        .unwrap();
+    insert!(
+        Product,
+        &db,
+        slug = "pin".to_string(),
+        name = "Pin".to_string(),
+        event_id = market.id,
+        status = ProductStatus::Published,
+        price = 2.0
+    )
+    .await
+    .unwrap();
+    let names = |rows: &[Event]| rows.iter().map(|e| e.name.clone()).collect::<Vec<_>>();
+
+    // Events with a published product under 5: a bind inside the subquery.
+    let cheap = Event::find()
+        .filter(
+            Event::ID.in_query(
+                Product::find()
+                    .filter(Product::STATUS.eq(ProductStatus::Published))
+                    .filter(Product::PRICE.lt(5.0))
+                    .column(Product::EVENT_ID),
+            ),
+        )
+        .fetch_all(&db)
+        .await
+        .unwrap();
+    assert_eq!(names(&cheap), ["Market"]);
+
+    // Binds before, inside and after the subquery stay in their places.
+    let rows = Event::find()
+        .filter(Event::NAME.ne("nobody"))
+        .filter(
+            Event::ID
+                .in_query(
+                    Product::find()
+                        .filter(Product::SLUG.in_(["mug".to_string(), "old-cap".to_string()]))
+                        .column(Product::EVENT_ID),
+                )
+                .or(Event::NAME.eq("Market")),
+        )
+        .filter(Event::NAME.starts_with("F").or(Event::NAME.eq("Market")))
+        .order_by(Event::NAME.asc())
+        .fetch_all(&db)
+        .await
+        .unwrap();
+    assert_eq!(names(&rows), ["Fair", "Market"]);
+
+    // An empty `in_` inside the subquery matches nothing.
+    let none = Event::find()
+        .filter(
+            Event::ID.in_query(
+                Product::find()
+                    .filter(Product::ID.in_([]))
+                    .column(Product::EVENT_ID),
+            ),
+        )
+        .count(&db)
+        .await
+        .unwrap();
+    assert_eq!(none, 0);
+
+    // Order and limit are kept: only the event of the priciest product.
+    let top = Event::find()
+        .filter(
+            Event::ID.in_query(
+                Product::find()
+                    .order_by(Product::PRICE.desc())
+                    .limit(1)
+                    .column(Product::EVENT_ID),
+            ),
+        )
+        .fetch_page(&db, 1, 10)
+        .await
+        .unwrap();
+    assert_eq!((top.total, names(&top.rows)), (1, vec!["Fair".to_string()]));
+
+    // The write builders take it too.
+    let archived = Product::update_set()
+        .set(Product::STATUS, ProductStatus::Archived)
+        .filter(
+            Product::EVENT_ID.in_query(
+                Event::find()
+                    .filter(Event::NAME.eq("Market"))
+                    .column(Event::ID),
+            ),
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+    assert_eq!(archived, 1);
+    let deleted = Product::delete_where()
+        .filter(
+            Product::EVENT_ID.in_query(
+                Event::find()
+                    .filter(Event::NAME.eq("Market"))
+                    .column(Event::ID),
+            ),
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+    assert_eq!(deleted, 1);
+}

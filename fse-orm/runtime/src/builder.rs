@@ -17,7 +17,7 @@ use sqlx::sqlite::SqliteRow;
 use sqlx::{QueryBuilder, Sqlite};
 
 use crate::Page;
-use crate::column::{BindFn, Bindable, Col, Cond, Order, bind_fn, quote_ident};
+use crate::column::{BindFn, Bindable, Col, Cond, Order, Subquery, bind_fn, quote_ident};
 
 pub struct SelectBuilder<T> {
     table: &'static str,
@@ -65,6 +65,35 @@ where
     pub fn offset(mut self, offset: i64) -> Self {
         self.offset = Some(offset.max(0));
         self
+    }
+
+    /// This query as a subquery selecting one column, for [`Col::in_query`]:
+    /// `SELECT "col" FROM "table" WHERE …` with the filters' binds, order
+    /// and limit kept.
+    pub fn column<U>(self, col: Col<U>) -> Subquery<U> {
+        let mut sql = Cond::fragment(format!(
+            "SELECT {} FROM {}",
+            quote_ident(col.name()),
+            quote_ident(self.table)
+        ));
+        for (i, cond) in self.conds.into_iter().enumerate() {
+            sql.push_sql(if i == 0 { " WHERE (" } else { " AND (" });
+            sql.append(cond);
+            sql.push_sql(")");
+        }
+        if !self.orders.is_empty() {
+            sql.push_sql(&format!(" ORDER BY {}", self.orders.join(", ")));
+        }
+        match (self.limit, self.offset) {
+            (Some(limit), Some(offset)) => sql.push_sql(&format!(" LIMIT {limit} OFFSET {offset}")),
+            (Some(limit), None) => sql.push_sql(&format!(" LIMIT {limit}")),
+            (None, Some(offset)) => sql.push_sql(&format!(" LIMIT -1 OFFSET {offset}")),
+            (None, None) => {}
+        }
+        Subquery {
+            sql,
+            _marker: PhantomData,
+        }
     }
 
     pub async fn fetch_all(self, db: impl sqlx::SqliteExecutor<'_>) -> sqlx::Result<Vec<T>> {

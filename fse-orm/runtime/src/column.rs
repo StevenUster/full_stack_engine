@@ -76,6 +76,24 @@ impl<T> Col<T> {
     pub fn is_not_null(self) -> Cond {
         Cond::fragment(format!("{} IS NOT NULL", quote_ident(self.name)))
     }
+
+    /// `col IN (SELECT …)`: rows whose `col` appears in the subquery's
+    /// column — e.g. the products of every event in a set of venues
+    /// without loading the event ids first:
+    ///
+    /// ```ignore
+    /// Product::EVENT_ID.in_query(Event::find().filter(Event::VENUE_ID.in_(venues)).column(Event::ID))
+    /// ```
+    ///
+    /// Unlike [`Col::in_`], the database does the lookup, so the number of
+    /// matching ids is not limited by SQLite's bind-parameter cap. Both
+    /// sides are typed alike: a `Col<i64>` only takes a `Subquery<i64>`.
+    pub fn in_query(self, subquery: Subquery<T>) -> Cond {
+        let mut cond = Cond::fragment(format!("{} IN (", quote_ident(self.name)));
+        cond.append(subquery.sql);
+        cond.push_sql(")");
+        cond
+    }
 }
 
 impl<T: Bindable> Col<T> {
@@ -161,12 +179,43 @@ pub struct Cond {
     pub(crate) binds: Vec<BindFn>,
 }
 
+/// One column of a SELECT, as the right-hand side of [`Col::in_query`] —
+/// made by [`crate::SelectBuilder::column`], which keeps the builder's
+/// filters (and their binds), order and limit.
+pub struct Subquery<T> {
+    pub(crate) sql: Cond,
+    pub(crate) _marker: PhantomData<fn() -> T>,
+}
+
 impl Cond {
-    fn fragment(sql: String) -> Self {
+    pub(crate) fn fragment(sql: String) -> Self {
         Self {
             fragments: vec![sql],
             binds: Vec::new(),
         }
+    }
+
+    /// Appends SQL text after everything so far. Only for generated text
+    /// (quoted identifiers, keywords): values always go in as binds.
+    pub(crate) fn push_sql(&mut self, sql: &str) {
+        if self.binds.len() == self.fragments.len() {
+            // Ends on a bind: the text starts a new fragment.
+            self.fragments.push(sql.to_string());
+        } else {
+            self.fragments
+                .last_mut()
+                .expect("condition has fragments")
+                .push_str(sql);
+        }
+    }
+
+    /// Appends another condition — its text glued on, its binds after ours,
+    /// so fragments and binds keep interleaving in textual order.
+    pub(crate) fn append(&mut self, other: Cond) {
+        let mut fragments = other.fragments.into_iter();
+        self.push_sql(&fragments.next().unwrap_or_default());
+        self.fragments.extend(fragments);
+        self.binds.extend(other.binds);
     }
 
     pub fn and(self, other: Cond) -> Cond {
@@ -187,36 +236,12 @@ impl Cond {
     }
 }
 
+/// `(a <separator> b)`.
 fn combine(a: Cond, separator: &str, b: Cond) -> Cond {
-    let mut fragments = a.fragments;
-    let mut binds = a.binds;
-
-    // Merge: `(` + a + separator + b + `)`, gluing the boundary fragments so
-    // fragments still interleave 1:1 with binds.
-    let mut b_fragments = b.fragments.into_iter();
-    let boundary = b_fragments.next().unwrap_or_default();
-    if binds.len() == fragments.len() {
-        // a ended on a bind with no trailing fragment.
-        fragments.push(format!("{separator}{boundary}"));
-    } else {
-        let last = fragments.last_mut().expect("condition has fragments");
-        last.push_str(separator);
-        last.push_str(&boundary);
-    }
-    fragments.extend(b_fragments);
-    binds.extend(b.binds);
-
-    fragments
-        .first_mut()
-        .expect("condition has fragments")
-        .insert(0, '(');
-    if binds.len() == fragments.len() {
-        fragments.push(")".into());
-    } else {
-        fragments
-            .last_mut()
-            .expect("condition has fragments")
-            .push(')');
-    }
-    Cond { fragments, binds }
+    let mut out = Cond::fragment("(".into());
+    out.append(a);
+    out.push_sql(separator);
+    out.append(b);
+    out.push_sql(")");
+    out
 }

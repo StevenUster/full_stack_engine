@@ -105,6 +105,23 @@ async fn builder_like_and_in_treat_payload_as_data() {
             .expect("in_ payload bound");
         // Only the legitimate "mug" should ever match.
         assert!(in_list.iter().all(|p| p.slug == "mug"));
+
+        // Inside a subquery the payload is still a bind.
+        let events = Event::find()
+            .filter(
+                Event::ID.in_query(
+                    Product::find()
+                        .filter(Product::SLUG.eq(payload.to_string()))
+                        .column(Product::EVENT_ID),
+                ),
+            )
+            .fetch_all(&db)
+            .await
+            .expect("subquery payload bound");
+        assert!(
+            events.is_empty(),
+            "payload {payload:?} matched via in_query()"
+        );
         products_still_intact(&db).await;
     }
 }

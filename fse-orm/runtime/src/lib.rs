@@ -13,7 +13,7 @@ pub mod column;
 pub use bind::__private;
 pub use bind::IntoColumn;
 pub use builder::{DeleteBuilder, SelectBuilder, UpdateBuilder};
-pub use column::{Bindable, Col, Cond, Order};
+pub use column::{Bindable, Col, Cond, Order, Subquery};
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;

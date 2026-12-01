@@ -7,7 +7,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-fse-orm-macros = { version = "=0.6.0", path = "../macros" }
+fse-orm-macros = { version = "=0.6.1", path = "../macros" }
 # 0.8.4: `begin_with` (for `begin_immediate`).
 sqlx = { version = "0.8.4", default-features = false, features = ["sqlite", "runtime-tokio"] }
 serde = "1.0"
