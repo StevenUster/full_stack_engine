@@ -60,6 +60,16 @@ child last; a same-named file of a more specific layer replaces the other):
 - `record-panels` — panels below a generated record form (check
   `meta.table`).
 
+### Modals
+
+`src/components/Modal.astro` is a `<dialog>` with a title and a close
+button; open it with `showModal()`. A `.modal-close-btn` with
+`data-modal-id`, or a click on the backdrop, closes it. A form inside it
+closes the modal as soon as it is sent (once the browser's validation and
+any `preventDefault` of the page have let it through), and a second send of
+that form is ignored until the page is left, so nothing is stored twice.
+`<form method="dialog">` closes it as before.
+
 ## Development
 
 ```bash

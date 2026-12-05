@@ -17,4 +17,4 @@ sqlx = { version = "0.8", default-features = false }
 
 [dev-dependencies]
 # Its own tests render with the default theme (see tests/contacts.rs).
-fse-theme-default = { version = "0.7.1", path = "../../../fse-theme-default" }
+fse-theme-default = { version = "0.7.2", path = "../../../fse-theme-default" }

@@ -10,7 +10,7 @@ publish = false
 # "sentry" for error reporting. Everything else comes from the prelude.
 full_stack_engine = { version = "14.3.1", path = "../framework", features = ["otel"] }
 # The default theme; the app's theme in themes/starter extends it.
-fse-theme-default = { version = "0.7.1", path = "../fse-theme-default" }
+fse-theme-default = { version = "0.7.2", path = "../fse-theme-default" }
 
 # Needed only because these crates' macros expand to absolute `::crate::` paths:
 # actix-web's #[get], serde's derive, fse-orm's queries, sqlx::migrate!.

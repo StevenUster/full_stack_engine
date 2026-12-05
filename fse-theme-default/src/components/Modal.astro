@@ -55,6 +55,39 @@ const { t } = ssr();
       if (clickedOutside) modal.close();
     }
   });
+
+  // A form in a modal closes it as soon as it is sent, instead of leaving it
+  // open (and clickable again) until the next page has loaded. `submit` fires
+  // only once the browser's own checks (`required`, number, email ...) pass,
+  // and a page's own check that refuses the form (`preventDefault` on the
+  // form itself) runs before this listener on `document`: either way an
+  // incomplete form keeps its modal open. The form stays marked until the
+  // page is left, so reopening the modal and sending it again before the
+  // next page arrives does not store the same thing twice.
+  const SUBMITTING = 'data-submitting';
+  document.addEventListener('submit', (e) => {
+    if (e.defaultPrevented || !(e.target instanceof HTMLFormElement)) return;
+    const form = e.target;
+    const dialog = form.closest('dialog');
+    if (!dialog) return;
+    const submitter = (e as SubmitEvent).submitter;
+    const method =
+      submitter?.getAttribute('formmethod') ?? form.getAttribute('method') ?? 'get';
+    // `method="dialog"` (a cancel button) closes the dialog by itself.
+    if (method.toLowerCase() === 'dialog') return;
+    if (form.hasAttribute(SUBMITTING)) e.preventDefault();
+    else form.setAttribute(SUBMITTING, '');
+    dialog.close();
+  });
+
+  // A page restored from the back/forward cache is the one left mid-submit:
+  // its forms may be sent again.
+  window.addEventListener('pageshow', (e) => {
+    if (!e.persisted) return;
+    document
+      .querySelectorAll(`form[${SUBMITTING}]`)
+      .forEach((form) => form.removeAttribute(SUBMITTING));
+  });
 </script>
 
 <style>

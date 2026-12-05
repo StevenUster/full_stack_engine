@@ -144,6 +144,8 @@ const modalId = `table-delete-modal-${crypto.randomUUID()}`;
 
     const confirmBtn = target.closest(".table-delete-confirm");
     if (confirmBtn) {
+      // Close at once (no second click); the reload follows the DELETE.
+      confirmBtn.closest("dialog")?.close();
       const url = confirmBtn.getAttribute("data-url");
       const errorMsg = confirmBtn.getAttribute("data-error-msg") || "Error occurred";
       if (url) {
