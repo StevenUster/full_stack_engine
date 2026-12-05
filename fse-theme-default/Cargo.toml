@@ -9,7 +9,7 @@ readme = "README.md"
 keywords = ["full_stack_engine", "theme", "templates"]
 categories = ["web-programming"]
 # Only the built output ships in the crate; the Astro sources ship on npm.
-include = ["lib.rs", "dist/**", "README.md"]
+include = ["/lib.rs", "/dist/**", "/README.md"]
 
 [lib]
 path = "lib.rs"

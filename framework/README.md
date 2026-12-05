@@ -163,6 +163,14 @@ OTLP/Sentry · WordPress-style parent/child themes (Astro compiled to Tera by
 | `starter/` | the reference app and the canonical `AGENTS.md` |
 | `docs/` | design notes and deep dives |
 
+The JS packages (`fse-ssr` and its test fixtures, `fse-theme-default`, the
+starter's theme) are one bun workspace: `package.json` and `bun.lock` at the
+root, linked to each other with `workspace:*`; `bun install` anywhere in the
+repository installs all of them. Don't point them at each other with `file:`.
+Bun mirrors a `file:` folder whole, its `node_modules` included, so
+`fse-ssr`'s fixtures (which depend on their own parent folder) nested one
+copy deeper on every install until `bun install` no longer finished.
+
 ## Design principles
 
 1. **Priorities, in order: Security → Reliability → Speed → Readability.**

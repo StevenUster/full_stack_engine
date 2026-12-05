@@ -1,0 +1,10 @@
+{
+  "name": "full-stack-engine-js",
+  "private": true,
+  "workspaces": [
+    "fse-ssr",
+    "fse-ssr/fixtures/*",
+    "fse-theme-default",
+    "starter/themes/starter"
+  ]
+}
