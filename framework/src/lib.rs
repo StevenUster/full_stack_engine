@@ -1651,6 +1651,17 @@ impl AppStack {
                 let fut = srv.call(req);
                 async move { apply_csp(env, nonce, fut.await?).await }
             })
+            // Pages are never kept by the browser, so back/forward asks the
+            // server again (see `apply_page_cache_control`). Outside
+            // `ErrorHandlers`, so the themed error page is covered too.
+            .wrap_fn(|req, srv| {
+                let fut = srv.call(req);
+                async move {
+                    let mut res = fut.await?;
+                    apply_page_cache_control(&mut res);
+                    Ok(res)
+                }
+            })
             // Echoes the request's correlation id back to the caller, so a
             // user reporting "it broke" can quote the id that finds the
             // exact request in the logs. Registered *outside*
@@ -2645,6 +2656,45 @@ const IMMUTABLE_CACHE_CONTROL: &str = "public, max-age=31536000, immutable";
 /// Everything else the theme serves. Short, and revalidated, because the URL
 /// stays the same when the file changes.
 const MUTABLE_CACHE_CONTROL: &str = "public, max-age=300, must-revalidate";
+
+/// Pages: rendered from live data, so the browser must not keep them.
+///
+/// A browser that keeps a page shows that copy again on back/forward without
+/// asking the server. Chrome reloads a history entry from its HTTP cache
+/// unrevalidated, and `no-cache` doesn't change that; only `no-store` does.
+/// Forms post with a full page load, so the history before a save belongs to
+/// an earlier document. Going back to the list from there showed the list as
+/// it was before the save. `no-store` also keeps most browsers'
+/// back/forward caches from restoring the page (the default theme refreshes
+/// one restored anyway). And a page seen while signed in no longer comes back
+/// out of the cache after sign-out.
+const PAGE_CACHE_CONTROL: &str = "no-store";
+
+/// Sets [`PAGE_CACHE_CONTROL`] on an HTML response to a GET or HEAD request
+/// that has no `Cache-Control` of its own: a handler, the asset service and
+/// the maintenance page keep the policy they chose.
+///
+/// Not on the answer to a POST (a form shown again with its errors). A
+/// browser can show that page again only from its cache, so with `no-store`
+/// going back to it would show the "Confirm Form Resubmission" page instead.
+fn apply_page_cache_control<B>(res: &mut ServiceResponse<B>) {
+    use actix_web::http::{Method, header};
+    let method = res.request().method();
+    if method != Method::GET && method != Method::HEAD {
+        return;
+    }
+    let headers = res.headers_mut();
+    let is_html = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.starts_with("text/html"));
+    if is_html && !headers.contains_key(header::CACHE_CONTROL) {
+        headers.insert(
+            header::CACHE_CONTROL,
+            header::HeaderValue::from_static(PAGE_CACHE_CONTROL),
+        );
+    }
+}
 
 /// True when the asset's URL contains a content hash, so its bytes can never
 /// change under the same name.

@@ -23,6 +23,28 @@ Before this, a 44 KB stylesheet was re-downloaded in full on every navigation â€
 no `Cache-Control`, no `ETag`, nothing telling the browser it could keep the copy
 it already had.
 
+### Pages are not kept
+
+A page is rendered from live data, so an HTML response to a GET is served
+`Cache-Control: no-store` unless its handler set a policy of its own.
+
+Without it, back/forward showed a page as it was. Forms post with a full page
+load, so the history before a save belongs to an earlier document. Going back
+there to the list showed the list from before the save:
+
+- Chrome reloads such a history entry from its HTTP cache without asking the
+  server. `no-cache` doesn't change that; only `no-store` does.
+- A back/forward cache restores the old document itself.
+
+`no-store` also keeps a page seen while signed in from coming back out of the
+cache after sign-out. When a browser restores a page from its back/forward cache
+anyway, the default theme's `Layout` fetches it again through the router and
+keeps the scroll position.
+
+The answer to a POST (a form shown again with its errors) keeps the browser's
+default. A browser can show that page again only from its cache, so with
+`no-store`, going back to it would show "Confirm Form Resubmission".
+
 ### The page payload
 
 Every page's render context is serialised into `__fse-props__` for client-side

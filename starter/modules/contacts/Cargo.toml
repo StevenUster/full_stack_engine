@@ -8,7 +8,7 @@ description = "Example fse module: a small address book."
 publish = false
 
 [dependencies]
-full_stack_engine = { version = "14.3.1", path = "../../../framework" }
+full_stack_engine = { version = "14.3.2", path = "../../../framework" }
 # Same reason as in the app: these crates' macros expand to `::crate::` paths.
 actix-web = "4"
 serde = { version = "1", features = ["derive"] }
@@ -17,4 +17,4 @@ sqlx = { version = "0.8", default-features = false }
 
 [dev-dependencies]
 # Its own tests render with the default theme (see tests/contacts.rs).
-fse-theme-default = { version = "0.7.2", path = "../../../fse-theme-default" }
+fse-theme-default = { version = "0.7.3", path = "../../../fse-theme-default" }

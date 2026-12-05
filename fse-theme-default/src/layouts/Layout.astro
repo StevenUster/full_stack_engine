@@ -92,6 +92,28 @@ const { t, lang, lang_prefix, user, maintenance_mode } = ssr<ShellContext>();
     </div>
 
     <script>
+      import { navigate } from "astro:transitions/client";
+
+      // A page restored from the back/forward cache shows the data it had when
+      // it was left. Forms post with a full page load, so that is the page from
+      // before the save. The server sends pages `no-store`, which keeps most
+      // browsers from restoring one; when one is restored anyway, fetch it
+      // again through the router (never a reload, which would resend a form
+      // whose answer this page was) and keep the scroll position.
+      window.addEventListener("pageshow", (e) => {
+        if (!e.persisted) return;
+        const href = location.href;
+        const { scrollX, scrollY } = window;
+        document.addEventListener(
+          "astro:after-swap",
+          () => {
+            if (location.href === href) scrollTo(scrollX, scrollY);
+          },
+          { once: true },
+        );
+        navigate(href, { history: "replace" });
+      });
+
       document.addEventListener("astro:page-load", () => {
         const openBtn = document.getElementById("open-sidebar");
         if (openBtn && !openBtn.dataset.bound) {

@@ -70,6 +70,14 @@ any `preventDefault` of the page have let it through), and a second send of
 that form is ignored until the page is left, so nothing is stored twice.
 `<form method="dialog">` closes it as before.
 
+### Back and forward
+
+The server sends pages `no-store`, so back/forward asks it again rather than
+showing a page as it was before a save. A page that a browser restores from
+its back/forward cache anyway is fetched again through the router by
+`src/layouts/Layout.astro` (scroll position kept). A child theme that
+overrides `Layout.astro` should keep that `pageshow` handler.
+
 ## Development
 
 ```bash
