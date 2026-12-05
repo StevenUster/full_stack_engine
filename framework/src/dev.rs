@@ -290,13 +290,7 @@ fn wait_for_change(seen: &Snapshot, server: &mut Option<Child>) -> io::Result<Sn
 /// the binary's path when the build succeeded. The path comes from cargo's
 /// own report, so `CARGO_TARGET_DIR` and profiles are respected.
 fn build(bin: &str) -> io::Result<Option<PathBuf>> {
-    let mut child = Command::new("cargo")
-        .args([
-            "build",
-            "--bin",
-            bin,
-            "--message-format=json-render-diagnostics",
-        ])
+    let mut child = cargo_build(bin)
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
         .spawn()?;
@@ -310,6 +304,37 @@ fn build(bin: &str) -> io::Result<Option<PathBuf>> {
     }
     let built = child.wait()?.success();
     Ok(executable.filter(|_| built))
+}
+
+/// The `cargo build` the runner runs, without the variables `cargo run`
+/// gave the runner about its own package.
+///
+/// The runner is started with `cargo run --bin dev`, which sets
+/// `CARGO_MANIFEST_DIR`, `CARGO_PKG_NAME`, `CARGO_PKG_VERSION_*`, … on it.
+/// A nested build must not see them: build scripts may watch them (`ring`
+/// declares `rerun-if-env-changed=CARGO_MANIFEST_DIR`), so a nested build
+/// that sees them set, following a `cargo run --bin dev` typed in a terminal
+/// that doesn't, reruns that script and recompiles everything built on it —
+/// `ring`, `rustls`, `reqwest`, `lettre`, … up to the app, a dozen crates
+/// twice on every start. rustup's variables stay, so the nested build uses
+/// the same toolchain.
+fn cargo_build(bin: &str) -> Command {
+    let mut command = Command::new("cargo");
+    command.args([
+        "build",
+        "--bin",
+        bin,
+        "--message-format=json-render-diagnostics",
+    ]);
+    for (key, _) in std::env::vars_os() {
+        let describes_a_package = key
+            .to_str()
+            .is_some_and(|k| k.starts_with("CARGO_PKG_") || k.starts_with("CARGO_MANIFEST_"));
+        if describes_a_package {
+            command.env_remove(key);
+        }
+    }
+    command
 }
 
 /// The executable named by a cargo `compiler-artifact` message for `bin`.
@@ -598,6 +623,34 @@ mod tests {
         for other in [lib, dev, r#"{"reason":"build-finished","success":true}"#, "not json"] {
             assert_eq!(artifact_executable(other, "my-app"), None, "{other}");
         }
+    }
+
+    /// `cargo test` sets the same package variables on this test binary as
+    /// `cargo run` sets on the runner.
+    #[test]
+    fn the_nested_build_does_not_inherit_the_runners_package() {
+        assert!(std::env::var_os("CARGO_MANIFEST_DIR").is_some());
+        let command = cargo_build("my-app");
+        let removed: Vec<&str> = command
+            .get_envs()
+            .filter(|(_, value)| value.is_none())
+            .filter_map(|(key, _)| key.to_str())
+            .collect();
+        for key in [
+            "CARGO_MANIFEST_DIR",
+            "CARGO_PKG_NAME",
+            "CARGO_PKG_VERSION_MAJOR",
+        ] {
+            assert!(removed.contains(&key), "{key} reaches the nested build");
+        }
+        for key in &removed {
+            assert!(
+                key.starts_with("CARGO_PKG_") || key.starts_with("CARGO_MANIFEST_"),
+                "{key} is removed"
+            );
+        }
+        let args: Vec<_> = command.get_args().collect();
+        assert_eq!(args[..3], ["build", "--bin", "my-app"]);
     }
 
     #[test]
