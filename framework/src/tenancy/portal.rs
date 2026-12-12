@@ -300,6 +300,24 @@ async fn create(
     else {
         return refuse("slug_taken").await;
     };
+    crate::audit::record(
+        state.platform(),
+        crate::audit::Entry::access("tenant_created")
+            .by(account.id)
+            .on("users", account.id)
+            .data(json!({ "slug": tenant.slug, "name": tenant.name })),
+    )
+    .await?;
+    if let Some(profile) = platform::member_profile(state.platform(), tenant.id, account.id).await?
+    {
+        crate::audit::record(
+            tenant.db(),
+            crate::audit::Entry::system("tenant_created")
+                .by(profile)
+                .data(json!({ "slug": tenant.slug, "name": tenant.name })),
+        )
+        .await?;
+    }
     tracing::info!(tenant.id = tenant.id, tenant.slug = %tenant.slug, account.id = account.id, "tenant created");
     Ok(interstitial(&format!("{}/login", tenant.base_url)))
 }
@@ -330,6 +348,12 @@ async fn open(
         .await?
         .is_none()
     {
+        // Recorded in the tenant: someone signed in on the portal tried to
+        // open it.
+        let email = platform::account(state.platform(), user.claims.sub)
+            .await?
+            .map(|a| a.email);
+        crate::audit::events::tenant_refused(tenant.db(), email.as_deref(), "not_member").await?;
         return Ok(denied());
     }
     // Without a browser state (a bookmarked portal link) start at the
@@ -415,6 +439,14 @@ async fn accept_invite(
             None => registry::insert_profile(&tenant.db, &account, &invite.role).await?,
         };
         platform::add_member(db, tenant.id, account.id, profile).await?;
+        crate::audit::record(
+            &tenant.db,
+            crate::audit::Entry::access("member_joined")
+                .by(profile)
+                .on("users", profile)
+                .data(json!({ "email": account.email, "role": invite.role })),
+        )
+        .await?;
     }
     platform::delete_invite(db, invite.id, tenant.id).await?;
     Ok(interstitial(&format!("{}/login", tenant.base_url)))
@@ -433,6 +465,14 @@ async fn decline_invite(
         .find(|i| i.id == *path)
     {
         platform::delete_invite(state.platform(), invite.id, invite.tenant_id).await?;
+        if let Some(tenant) = state.registry.by_id(invite.tenant_id).await? {
+            crate::audit::record(
+                &tenant.db,
+                crate::audit::Entry::access("invite_declined")
+                    .data(json!({ "email": account.email, "role": invite.role })),
+            )
+            .await?;
+        }
     }
     Ok(see_other("/"))
 }

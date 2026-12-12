@@ -250,6 +250,13 @@ pub(crate) async fn toggle(
         _ => return Err(AppError::BadRequest("enabled must be 1 or 0".into())),
     };
     state.set(on).await.context("switching maintenance mode")?;
+    crate::audit::record(
+        &crate::tenancy::RequestDb::db(&req),
+        crate::audit::Entry::system("maintenance")
+            .by(user.id())
+            .data(serde_json::json!({ "enabled": on })),
+    )
+    .await?;
     info!(
         user.id = user.id(),
         enabled = on,

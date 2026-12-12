@@ -148,23 +148,30 @@ async fn handoff<R: Role>(
     let browser_state = req
         .cookie(state_cookie_name(&data))
         .map(|c| c.value().to_string());
+    // Every refusal goes into the tenant's audit log (when it has one).
+    let refused = async |email: Option<&str>, reason: &str| -> AppResult {
+        crate::audit::events::tenant_refused(&tenant.db, email, reason).await?;
+        Ok(denied())
+    };
     let (Some(token), Some(browser_state)) = (query.token.as_deref(), browser_state) else {
-        return Ok(denied());
+        return refused(None, "no_ticket").await;
     };
     let Some((account_id, state_hash)) =
         platform::consume_handoff(&tenant.platform, &hash_token(token), tenant.id).await?
     else {
-        return Ok(denied());
+        return refused(None, "bad_ticket").await;
     };
+    let account = platform::account(&tenant.platform, account_id).await?;
+    let email = account.as_ref().map(|a| a.email.clone());
     if state_hash != hash_token(&browser_state) {
-        return Ok(denied());
+        return refused(email.as_deref(), "state_mismatch").await;
     }
     let Some(profile) = platform::member_profile(&tenant.platform, tenant.id, account_id).await?
     else {
-        return Ok(denied());
+        return refused(email.as_deref(), "not_member").await;
     };
-    let Some(account) = platform::account(&tenant.platform, account_id).await? else {
-        return Ok(denied());
+    let Some(account) = account else {
+        return refused(None, "no_account").await;
     };
     let role: Option<String> = sqlx::query_scalar("SELECT role FROM users WHERE id = ?")
         .bind(profile)
@@ -174,7 +181,7 @@ async fn handoff<R: Role>(
         .and_then(|r| R::try_from_role_str(&r))
         .filter(|r| !r.is_none())
     else {
-        return Ok(denied());
+        return refused(Some(&account.email), "no_access").await;
     };
 
     // The account is the source of truth for who the member is: its current
@@ -191,6 +198,8 @@ async fn handoff<R: Role>(
         tracing::warn!(tenant.id = tenant.id, profile, error = %err, "syncing a member's profile failed");
     }
 
+    crate::audit::events::by_user(&req, profile, "sign_in", json!({ "role": role.as_str() }))
+        .await?;
     let jwt = crate::auth::create_tenant_session_jwt(
         profile,
         &role,
@@ -222,6 +231,7 @@ async fn logout<R: Role>(req: HttpRequest, data: web::Data<AppData>) -> AppResul
         .await?
     {
         crate::auth::revoke_sessions(&tenant.db, claims.sub).await?;
+        crate::audit::events::by_user(&req, claims.sub, "sign_out", json!({})).await?;
     }
     let mut res = interstitial(&format!("{}/logout", tenant.portal_url));
     res.add_cookie(&crate::auth::logout_cookie_for(&req, &data))
@@ -351,6 +361,13 @@ async fn invite<R: Role>(
         Some(user.claims.sub),
     )
     .await?;
+    crate::audit::events::done_by(
+        &req,
+        user.claims.sub,
+        "member_invited",
+        json!({ "email": email, "role": role.as_str() }),
+    )
+    .await?;
     let t = data.locale(&data.request_lang(&req));
     let subject = t["tenancy"]["invite_email"]["subject"]
         .as_str()
@@ -382,6 +399,13 @@ async fn revoke_invite<R: Role>(
     let tenant = tenant_of(&req)?;
     user.require_permission("users.write")?;
     platform::delete_invite(&tenant.platform, *path, tenant.id).await?;
+    crate::audit::events::done_by(
+        &req,
+        user.claims.sub,
+        "invite_revoked",
+        json!({ "invite": *path }),
+    )
+    .await?;
     Ok(see_other(&format!(
         "{}/users?flash=invite_revoked",
         data.lang_prefix(&req)
@@ -414,6 +438,10 @@ async fn remove_member<R: Role>(
         .iter()
         .find(|r| r.is_none())
         .map_or("none", Role::as_str);
+    let email: Option<String> = sqlx::query_scalar("SELECT email FROM users WHERE id = ?")
+        .bind(id)
+        .fetch_optional(&tenant.db)
+        .await?;
     sqlx::query("UPDATE users SET role = ?, email = ?, sessions_valid_after = ? WHERE id = ?")
         .bind(no_access)
         .bind(format!("removed-{id}@{}.invalid", tenant.slug))
@@ -423,6 +451,14 @@ async fn remove_member<R: Role>(
         .await?;
     crate::auth::invalidate_session_cache(id);
     platform::remove_member_profile(&tenant.platform, tenant.id, id).await?;
+    crate::audit::events::about_user(
+        &req,
+        user.claims.sub,
+        id,
+        "member_removed",
+        json!({ "email": email, "role": target.as_str() }),
+    )
+    .await?;
     tracing::info!(tenant.id = tenant.id, profile = id, "member removed");
     Ok(HttpResponse::Ok().finish())
 }

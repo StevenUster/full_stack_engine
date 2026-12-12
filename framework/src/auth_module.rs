@@ -337,6 +337,7 @@ async fn login_submit<R: Role>(
     }
 
     let user = fetch_by_email(&req.db(), &email).await?;
+    let account = user.as_ref().map(|u| u.id);
 
     let dummy_hash = DUMMY_HASH
         .get_or_try_init(|| hash_password_async("dummy_password_for_timing_safety"))
@@ -355,16 +356,24 @@ async fn login_submit<R: Role>(
         password_ok.then_some((u, role))
     });
     let Some((user, role)) = user else {
+        let reason = match (account, password_ok) {
+            (None, _) => "unknown_account",
+            (Some(_), false) => "wrong_password",
+            (Some(_), true) => "no_access",
+        };
+        crate::audit::events::login_failed(&req, account, &email, reason).await?;
         return Ok(req
             .render_tpl("login", &json!({"error": "invalid_credentials"}))
             .await);
     };
 
     if !user.is_verified {
+        crate::audit::events::login_failed(&req, account, &email, "unconfirmed").await?;
         return Ok(req
             .render_tpl("login", &json!({"error": "confirm_email"}))
             .await);
     }
+    crate::audit::events::by_user(&req, user.id, "sign_in", json!({})).await?;
 
     let claims_user = User::<R> {
         id: user.id,
@@ -405,6 +414,7 @@ async fn logout<R: Role>(data: web::Data<AppData>, req: HttpRequest) -> AppResul
         .await?
     {
         crate::auth::revoke_sessions(&req.db(), claims.sub).await?;
+        crate::audit::events::by_user(&req, claims.sub, "sign_out", json!({})).await?;
     }
 
     Ok(HttpResponse::SeeOther()
@@ -548,7 +558,11 @@ async fn register_submit(
     .await;
 
     match insert_result {
-        Ok(_) => {}
+        Ok(done) => {
+            let id = done.last_insert_rowid();
+            crate::audit::events::by_user(&req, id, "registered", json!({ "email": email }))
+                .await?;
+        }
         // The email is already registered. Relying on the UNIQUE constraint
         // (instead of a check-then-insert, which races with a concurrent
         // registration) and responding exactly like a successful
@@ -714,6 +728,7 @@ async fn forgot_password_submit(
     };
 
     let token = issue_reset_token(&req.db(), user.id).await?;
+    crate::audit::events::by_user(&req, user.id, "password_reset_requested", json!({})).await?;
 
     let reset_url = format!(
         "{}://{}/reset-password?token={token}",
@@ -810,6 +825,7 @@ async fn reset_password_submit(req: HttpRequest, form: web::Form<ResetPasswordFo
 
     if let Some(id) = reset_user_id {
         crate::auth::invalidate_session_cache(id);
+        crate::audit::events::by_user(&req, id, "password_reset", json!({})).await?;
     }
 
     if reset_user_id.is_none() {
@@ -931,6 +947,13 @@ async fn change_email_submit<R: Role>(
         .bind(user_id)
         .execute(&req.db())
         .await?;
+        crate::audit::events::by_user(
+            &req,
+            user_id,
+            "email_changed",
+            json!({ "old": current_email, "new": new_email }),
+        )
+        .await?;
         return render_settings(json!({"email_success": "email_updated"})).await;
     }
 
@@ -944,6 +967,13 @@ async fn change_email_submit<R: Role>(
     .bind(token_expiry())
     .bind(user_id)
     .execute(&req.db())
+    .await?;
+    crate::audit::events::by_user(
+        &req,
+        user_id,
+        "email_change_requested",
+        json!({ "old": current_email, "new": new_email }),
+    )
     .await?;
 
     let verify_url = format!(
@@ -1010,6 +1040,8 @@ async fn verify_email_change(
     .execute(&req.db())
     .await?;
     crate::auth::invalidate_session_cache(user_id);
+    crate::audit::events::by_user(&req, user_id, "email_changed", json!({ "new": new_email }))
+        .await?;
 
     Ok(see_other("/logout"))
 }
@@ -1027,6 +1059,7 @@ async fn settings_password_reset<R: Role>(
         .ok_or_else(|| AppError::NotFound("User not found".to_string()))?;
 
     let token = issue_reset_token(&req.db(), user_id).await?;
+    crate::audit::events::by_user(&req, user_id, "password_reset_requested", json!({})).await?;
 
     let reset_url = format!(
         "{}://{}/reset-password?token={token}",
@@ -1072,6 +1105,7 @@ async fn delete_account<R: Role>(req: HttpRequest, user: AuthUser<R>) -> AppResu
             settings_context_in(&req.db(), user.claims.sub, json!({ "error": message })).await?;
         return Ok(req.render_tpl("settings", &ctx).await);
     }
+    crate::audit::events::by_user(&req, user.claims.sub, "account_deleted", json!({})).await?;
     sqlx::query("DELETE FROM users WHERE id = ?")
         .bind(user.claims.sub)
         .execute(&req.db())
@@ -1265,11 +1299,8 @@ pub(crate) async fn user_update<R: Role>(
     if user_id == user.claims.sub {
         return Err(AppError::NoAuth);
     }
-    if !new_role.is_covered_by(actor)
-        || !target_role::<R>(&req.db(), user_id)
-            .await?
-            .is_covered_by(actor)
-    {
+    let old_role = target_role::<R>(&req.db(), user_id).await?;
+    if !new_role.is_covered_by(actor) || !old_role.is_covered_by(actor) {
         return Err(AppError::NoAuth);
     }
 
@@ -1281,6 +1312,16 @@ pub(crate) async fn user_update<R: Role>(
         .execute(&req.db())
         .await?;
     crate::auth::invalidate_session_cache(user_id);
+    if old_role.as_str() != new_role.as_str() {
+        crate::audit::events::about_user(
+            &req,
+            user.claims.sub,
+            user_id,
+            "access_changed",
+            json!({ "old": old_role.as_str(), "new": new_role.as_str() }),
+        )
+        .await?;
+    }
 
     Ok(HttpResponse::Found()
         .append_header((LOCATION, "/users"))
@@ -1304,10 +1345,22 @@ async fn user_delete<R: Role>(
         return Err(AppError::NoAuth);
     }
 
+    let email: Option<String> = sqlx::query_scalar("SELECT email FROM users WHERE id = ?")
+        .bind(user_id)
+        .fetch_optional(&req.db())
+        .await?;
     sqlx::query("DELETE FROM users WHERE id = ?")
         .bind(user_id)
         .execute(&req.db())
         .await?;
     crate::auth::invalidate_session_cache(user_id);
+    crate::audit::events::about_user(
+        &req,
+        user.claims.sub,
+        user_id,
+        "user_deleted",
+        json!({ "email": email }),
+    )
+    .await?;
     Ok(HttpResponse::Ok().finish())
 }

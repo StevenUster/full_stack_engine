@@ -24,6 +24,7 @@
 pub(crate) mod chain;
 pub(crate) mod commands;
 pub(crate) mod context;
+pub(crate) mod events;
 pub(crate) mod jobs;
 pub(crate) mod routes;
 mod sign;
