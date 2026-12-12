@@ -27,7 +27,11 @@ fn theme() -> Theme {
         ("login", "LOGIN error={{ error | default(value='') }}"),
         ("register", "REGISTER"),
         ("register-success", "REGISTERED"),
-        ("settings", "SETTINGS"),
+        (
+            "settings",
+            "SETTINGS {% if sign_ins is defined %}SIGNINS {% for e in sign_ins %}{{ e.action }}\
+             {% if e.reason %}({{ e.reason }}){% endif %};{% endfor %}{% endif %}",
+        ),
         ("error", "ERROR {{ status }}"),
         ("public/error", "PUBLIC ERROR {{ status }}"),
         ("portal", "PORTAL"),
@@ -286,4 +290,27 @@ async fn a_new_tenant_starts_its_log_and_every_chain_verifies() {
     assert!(actions(&own).contains(&"tenant_created"), "{own:?}");
     app.run_command("audit-checkpoint", &[]).await.unwrap();
     app.run_command("audit-verify", &[]).await.unwrap();
+}
+
+#[actix_web::test]
+async fn an_account_sees_its_own_sign_ins() {
+    let app = app().await;
+    let account = app.account("me@portal.test").await;
+    let res = app
+        .post("/login")
+        .form(&[
+            ("email", "me@portal.test"),
+            ("password", "wrong-password-1"),
+        ])
+        .send()
+        .await;
+    assert!(res.body.contains("invalid_credentials"));
+    let page = app.get("/settings").as_user(&account).send().await;
+    assert_eq!(page.status, 200, "{}", page.body);
+    assert!(
+        page.body
+            .contains("SIGNINS sign_in_failed(wrong_password);"),
+        "{}",
+        page.body
+    );
 }

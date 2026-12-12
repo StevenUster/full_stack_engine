@@ -574,7 +574,6 @@ pub async fn set_retention(
 /// # Errors
 ///
 /// The database error.
-#[allow(dead_code)] // the settings page uses it
 pub(crate) async fn set_flag(db: &SqlitePool, key: &str, on: bool, by: i64) -> AppResult<()> {
     let mut tx = fse_orm::begin_immediate(db).await?;
     sqlx::query(

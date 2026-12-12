@@ -1098,7 +1098,14 @@ async fn render_form(
         Some(id) if !is_new => related_panels(meta, &req.db(), &cx.user, id).await?,
         _ => Vec::new(),
     };
-    let ctx = json!({
+    // The record's own history, with the audit log (see `audit`).
+    let history = match row["id"].as_i64() {
+        Some(id) if !is_new => {
+            crate::audit::routes::history(req, data, &cx.user, &meta.table.name, id).await?
+        }
+        _ => None,
+    };
+    let mut ctx = json!({
         "meta": meta_ctx,
         "row": row,
         "errors": errors,
@@ -1110,6 +1117,9 @@ async fn render_form(
         "parent": cx.parent,
         "related": related,
     });
+    if let (Some(history), Some(obj)) = (history, ctx.as_object_mut()) {
+        obj.insert("history".to_string(), history);
+    }
     let name = template_name(
         data,
         &format!("{}/form", meta.template_namespace()),

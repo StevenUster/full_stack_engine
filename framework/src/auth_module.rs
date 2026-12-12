@@ -892,7 +892,13 @@ async fn settings_context_in(
 }
 
 async fn settings_page<R: Role>(req: HttpRequest, user: AuthUser<R>) -> AppResult {
-    let ctx = settings_context_in(&req.db(), user.claims.sub, json!({})).await?;
+    let mut ctx = settings_context_in(&req.db(), user.claims.sub, json!({})).await?;
+    // The account's own sign-ins, with the audit log.
+    if let Some(sign_ins) =
+        crate::audit::routes::account_history(&req, &req.db(), user.claims.sub).await?
+    {
+        ctx["sign_ins"] = sign_ins;
+    }
     Ok(req.render_tpl("settings", &ctx).await)
 }
 

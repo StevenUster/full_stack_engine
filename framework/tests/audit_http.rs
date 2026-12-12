@@ -90,9 +90,32 @@ fn theme() -> Theme {
         ("fse/list", "LIST"),
         (
             "fse/form",
-            "FORM {% for e in errors %}{{ e.field }}={{ e.code }};{% endfor %}",
+            "FORM {% for e in errors %}{{ e.field }}={{ e.code }};{% endfor %}\
+             {% if history is defined %}HISTORY {% for e in history.entries %}{{ e.action }};{% endfor %}\
+             all={{ history.all }}{% endif %}",
         ),
         ("fse/links", "LINKS"),
+        (
+            "admin/audit",
+            "AUDIT total={{ total }} {% for e in entries %}E{{ e.seq }} {{ e.action }} \
+             {{ e.table_name }} {{ e.summary }};{% endfor %} settings={{ can_settings }}",
+        ),
+        (
+            "admin/audit/entry",
+            "ENTRY {{ entry.action }} {% for c in entry.changes %}{{ c.field }}:{{ c.old }}>{{ c.new }};\
+             {% endfor %}SAME {% for e in same_request %}{{ e.table_name }};{% endfor %}",
+        ),
+        (
+            "admin/audit/verify",
+            "VERIFY ok={{ report.ok }} entries={{ report.entries }}",
+        ),
+        (
+            "admin/audit/settings",
+            "AUDIT SETTINGS readers={{ history_for_readers }} digest={{ digest }} \
+             change={{ retention.change.requested | default(value='forever') }} \
+             pending={{ retention.change.pending_from | default(value='') }} \
+             errors={{ errors | join(sep=',') }} saved={{ saved }}",
+        ),
     ] {
         theme = theme.with_file(&format!("{name}.html"), body);
     }
@@ -398,4 +421,231 @@ async fn the_whole_log_verifies() {
         .await
         .unwrap();
     assert!(f.app.run_command("audit-verify", &[]).await.is_err());
+}
+
+#[actix_web::test]
+async fn the_protokoll_needs_its_permission_and_filters() {
+    let f = fixture().await;
+    let id = create_item(&f, "B-1").await;
+    let clerk = f.app.user("clerk@audit.test", AppRole::Clerk).await;
+    assert_eq!(
+        f.app
+            .get("/admin/audit")
+            .as_user(&clerk)
+            .send()
+            .await
+            .status,
+        404
+    );
+
+    let page = f.app.get("/admin/audit").as_user(&f.boss).send().await;
+    assert_eq!(page.status, 200, "{}", page.body);
+    assert!(page.body.contains("create au_items"), "{}", page.body);
+    assert!(page.body.contains("settings=true"), "{}", page.body);
+    let page = f
+        .app
+        .get(&format!(
+            "/admin/audit?table=au_item_companies&kind=change&row={}",
+            id + 100
+        ))
+        .as_user(&f.boss)
+        .send()
+        .await;
+    assert!(page.body.contains("total=0"), "{}", page.body);
+    let page = f
+        .app
+        .get("/admin/audit?table=au_item_companies")
+        .as_user(&f.boss)
+        .send()
+        .await;
+    assert!(page.body.contains("total=1"), "{}", page.body);
+    let page = f
+        .app
+        .get("/admin/audit?q=B-1")
+        .as_user(&f.boss)
+        .send()
+        .await;
+    assert!(page.body.contains("total=1"), "{}", page.body);
+}
+
+#[actix_web::test]
+async fn an_entry_shows_its_changes_and_its_request() {
+    let f = fixture().await;
+    let id = create_item(&f, "B-1").await;
+    let seq: i64 = sqlx::query_scalar(
+        "SELECT seq FROM fse_audit_log WHERE table_name = 'au_items' AND action = 'create'",
+    )
+    .fetch_one(&f.app.db)
+    .await
+    .unwrap();
+    let page = f
+        .app
+        .get(&format!("/admin/audit/{seq}"))
+        .as_user(&f.boss)
+        .send()
+        .await;
+    assert!(page.body.contains("ENTRY create"), "{}", page.body);
+    assert!(
+        page.body.contains("SAME au_item_companies;"),
+        "{}",
+        page.body
+    );
+    let res = f
+        .app
+        .post(&format!("/admin/au_items/{id}"))
+        .as_user(&f.boss)
+        .form(&[("sku", "B-1"), ("name", "Nut"), ("price", "1.5")])
+        .send()
+        .await;
+    assert_eq!(res.status, 302);
+    let page = f
+        .app
+        .get(&format!("/admin/audit/{}", seq + 2))
+        .as_user(&f.boss)
+        .send()
+        .await;
+    assert!(
+        page.body.contains("ENTRY update name:Bolt>Nut;"),
+        "{}",
+        page.body
+    );
+}
+
+#[actix_web::test]
+async fn checking_and_exporting_the_log() {
+    let f = fixture().await;
+    create_item(&f, "B-1").await;
+    let page = f
+        .app
+        .post("/admin/audit/verify")
+        .as_user(&f.boss)
+        .send()
+        .await;
+    assert!(page.body.contains("VERIFY ok=true"), "{}", page.body);
+
+    let export = f
+        .app
+        .get("/admin/audit/export")
+        .as_user(&f.boss)
+        .send()
+        .await;
+    assert_eq!(export.status, 200);
+    assert!(
+        export
+            .headers
+            .get("content-disposition")
+            .is_some_and(|v| v.to_str().unwrap().contains("attachment")),
+    );
+    // The export recorded itself, and verifies on its own.
+    assert!(
+        export.body.contains("\"action\":\"exported\""),
+        "{}",
+        export.body
+    );
+    let path = std::env::temp_dir().join(format!("audit-http-export-{}.jsonl", std::process::id()));
+    std::fs::write(&path, &export.body).unwrap();
+    f.app
+        .run_command("audit-verify", &["--file", path.to_str().unwrap()])
+        .await
+        .unwrap();
+    std::fs::write(&path, export.body.replacen("Bolt", "Belt", 1)).unwrap();
+    assert!(
+        f.app
+            .run_command("audit-verify", &["--file", path.to_str().unwrap()])
+            .await
+            .is_err()
+    );
+    let _ = std::fs::remove_file(&path);
+
+    sqlx::query("DROP TRIGGER fse_audit_log_only_prune")
+        .execute(&f.app.db)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE fse_audit_log SET ip = '198.51.100.1' WHERE seq = 2")
+        .execute(&f.app.db)
+        .await
+        .unwrap();
+    let page = f
+        .app
+        .post("/admin/audit/verify")
+        .as_user(&f.boss)
+        .send()
+        .await;
+    assert!(page.body.contains("VERIFY ok=false"), "{}", page.body);
+}
+
+#[actix_web::test]
+async fn settings_guard_the_retention_and_the_history() {
+    let f = fixture().await;
+    let id = create_item(&f, "B-1").await;
+    let clerk = f.app.user("clerk@audit.test", AppRole::Clerk).await;
+    assert_eq!(
+        f.app
+            .get("/admin/audit/settings")
+            .as_user(&clerk)
+            .send()
+            .await
+            .status,
+        404
+    );
+    // Readers of a record see its history by default.
+    let form = f
+        .app
+        .get(&format!("/admin/au_items/{id}"))
+        .as_user(&clerk)
+        .send()
+        .await;
+    assert!(
+        form.body.contains("HISTORY create;all=false"),
+        "{}",
+        form.body
+    );
+
+    let save = async |fields: &[(&str, &str)]| {
+        f.app
+            .post("/admin/audit/settings")
+            .as_user(&f.boss)
+            .form(fields)
+            .send()
+            .await
+    };
+    // Below the minimum: refused.
+    let res = save(&[("history_for_readers", "true"), ("retention_change", "30")]).await;
+    assert!(res.body.contains("errors=change"), "{}", res.body);
+    // 120 days: accepted, and pending for the delay (a shortening from
+    // "forever").
+    let res = save(&[("history_for_readers", "true"), ("retention_change", "120")]).await;
+    assert_eq!(res.status, 303, "{}", res.body);
+    let page = f
+        .app
+        .get("/admin/audit/settings")
+        .as_user(&f.boss)
+        .send()
+        .await;
+    assert!(page.body.contains("change=120"), "{}", page.body);
+    assert!(!page.body.contains("pending= "), "{}", page.body);
+    // History for readers off: the clerk no longer sees it, the boss does.
+    let res = save(&[("retention_change", "120")]).await;
+    assert_eq!(res.status, 303);
+    let form = f
+        .app
+        .get(&format!("/admin/au_items/{id}"))
+        .as_user(&clerk)
+        .send()
+        .await;
+    assert!(!form.body.contains("HISTORY"), "{}", form.body);
+    let form = f
+        .app
+        .get(&format!("/admin/au_items/{id}"))
+        .as_user(&f.boss)
+        .send()
+        .await;
+    assert!(form.body.contains("HISTORY"), "{}", form.body);
+    // Every change of the settings is in the log.
+    let changes: Vec<String> =
+        sqlx::query_scalar("SELECT action FROM fse_audit_log WHERE kind = 'system' ORDER BY seq")
+            .fetch_all(&f.app.db)
+            .await
+            .unwrap();
+    assert_eq!(changes, ["retention_changed", "setting_changed"]);
 }

@@ -419,3 +419,36 @@ async fn an_export_verifies_offline() {
     assert!(!report.ok);
     let _ = std::fs::remove_file(&path);
 }
+
+#[tokio::test]
+async fn retention_settings_keep_the_floor_and_the_delay() {
+    let (db, audit) = (db().await, new_audit());
+    add(&db, 2).await;
+    scope(system("test"), async {
+        assert_eq!(
+            super::set_retention(&db, Kind::Change, Some(30), 1)
+                .await
+                .unwrap(),
+            Err(super::RetentionError::BelowMinimum)
+        );
+        super::set_retention(&db, Kind::Change, Some(120), 1)
+            .await
+            .unwrap()
+            .unwrap();
+        // A shortening from "forever": still forever for the delay.
+        let r = super::retention(&db, Kind::Change).await.unwrap();
+        assert_eq!((r.requested, r.in_force()), (Some(120), None));
+        // Lengthening applies at once.
+        super::set_retention(&db, Kind::Change, None, 1)
+            .await
+            .unwrap()
+            .unwrap();
+        let r = super::retention(&db, Kind::Change).await.unwrap();
+        assert_eq!((r.requested, r.in_force(), r.from), (None, None, None));
+        // Nothing is old enough, nothing pruned, the chain verifies.
+        assert_eq!(super::prune_expired(&db, "test").await.unwrap(), 0);
+    })
+    .await;
+    let report = audit.verify(&db).await.unwrap();
+    assert!(report.ok, "{:?}", report.problems);
+}

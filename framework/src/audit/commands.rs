@@ -201,7 +201,6 @@ pub(crate) fn stored_of(v: &serde_json::Value) -> Option<Stored> {
 }
 
 /// A stored entry as an export line.
-#[allow(dead_code)] // the export route uses it
 pub(crate) fn export_line(e: &Stored) -> serde_json::Value {
     let mut out = serde_json::json!({
         "seq": e.seq,

@@ -95,6 +95,16 @@ pub fn inject_nav<R: crate::structs::Role>(
                     && claims.role.has_permission(crate::settings::READ_PERMISSION),
             }),
         );
+        // The Protokoll's link, only in an app with the audit log.
+        if crate::audit::active()
+            && let Some(user) = &user
+            && let Some(entry) = obj.get_mut("user").and_then(|u| u.as_object_mut())
+        {
+            entry.insert(
+                "can_audit".to_string(),
+                serde_json::json!(user.has_permission(crate::audit::READ_PERMISSION)),
+            );
+        }
     }
     if let Some(crate::tenancy::Site::Tenant(tenant)) = site {
         obj.insert(
@@ -223,7 +233,7 @@ fn nav_groups(
 }
 
 /// `event_letters` → `Event letters`: the label of a model nobody translated.
-fn humanize(table: &str) -> String {
+pub(crate) fn humanize(table: &str) -> String {
     let words = table.replace('_', " ");
     let mut chars = words.chars();
     chars.next().map_or_else(String::new, |first| {
