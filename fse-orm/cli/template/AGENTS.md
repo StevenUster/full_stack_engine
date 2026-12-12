@@ -54,6 +54,13 @@ With themes (`themes/<name>/`): `bun install && bun run build` in each
 before `cargo build` (every built `dist/` is embedded in the binary), or
 `cargo run --bin dev`, which builds the unbuilt ones itself.
 
+Each app's dev servers need ports of their own (default: backend 8080,
+theme 4321). To run two apps at once, give one other ports: `PORT` and
+`DOMAIN` in `.env`, `[themes] dev_server = "http://localhost:4322"` in
+`fse.toml` and the same port in the theme's `astro.config.mjs`
+(`server: { port: 4322 }`). `cargo run --bin dev` refuses to start on a
+port something already answers on.
+
 ### Layout
 
 ```

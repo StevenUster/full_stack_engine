@@ -36,7 +36,7 @@ use crate::rate_limiter::TrustedProxies;
 /// produces a 44-char value that clears this comfortably.
 pub const MIN_JWT_SECRET_LEN: usize = 32;
 
-const DEFAULT_PORT: u16 = 8080;
+pub(crate) const DEFAULT_PORT: u16 = 8080;
 const DEFAULT_MIGRATIONS_DIR: &str = "./migrations";
 const DEFAULT_RATE_LIMIT_PER_SECOND: u64 = 100;
 const DEFAULT_RATE_LIMIT_BURST: u32 = 500;

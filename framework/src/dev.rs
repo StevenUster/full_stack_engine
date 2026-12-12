@@ -43,8 +43,10 @@ pub struct DevServer {
     pub bin: String,
     /// The app's themes folder, relative to the manifest.
     pub themes_dir: String,
-    /// The theme dev server's port, for the message printed at startup. The
-    /// port itself comes from the theme's own config.
+    /// The theme dev server's port: the one `[themes] dev_server` in
+    /// `fse.toml` names (default 4321) — what the backend proxies to. The
+    /// theme's own config (`astro.config`) must listen there. Checked to be
+    /// free at startup, and printed.
     pub theme_port: u16,
     /// How long to let the theme dev server boot before starting the backend.
     /// The backend proxies to it in dev, so starting first means the first
@@ -59,7 +61,9 @@ impl Default for DevServer {
             themes_dir: fse_toml_themes()
                 .and_then(|t| t.get("dir")?.as_str().map(str::to_string))
                 .unwrap_or_else(|| "themes".to_string()),
-            theme_port: 4321,
+            theme_port: fse_toml_themes()
+                .and_then(|t| t.get("dev_server")?.as_str().and_then(url_port))
+                .unwrap_or(4321),
             theme_startup: std::time::Duration::from_secs(2),
         }
     }
@@ -128,10 +132,41 @@ impl DevServer {
                 fse_toml_themes().and_then(|t| t.get("active")?.as_str().map(str::to_string))
             });
         let active = active_theme(&themes, configured.as_deref())?;
+        let dev_theme = active
+            .and_then(|name| themes.iter().find(|t| t.name == name))
+            .filter(|t| t.npm);
+
+        // Another app's dev server on the same ports would answer in this
+        // app's place: the browser would show its pages (404s here, a login
+        // that knows nobody), and its theme server would render this app's
+        // templates. Refuse to start instead.
+        let backend_port = std::env::var("PORT")
+            .ok()
+            .and_then(|p| p.trim().parse::<u16>().ok())
+            .unwrap_or(crate::config::DEFAULT_PORT);
+        let mut taken = Vec::new();
+        if port_taken(backend_port) {
+            taken.push(format!("{backend_port} (the backend: PORT in .env)"));
+        }
+        if dev_theme.is_some() && port_taken(self.theme_port) {
+            taken.push(format!(
+                "{} (the theme's dev server: [themes] dev_server in fse.toml, and the \
+                 port in the theme's astro.config)",
+                self.theme_port
+            ));
+        }
+        if !taken.is_empty() {
+            eprintln!(
+                "❌ Already in use: {}.\n   Is another app's dev server (or this one) still \
+                 running? Stop it — or give this app its own ports.",
+                taken.join(", ")
+            );
+            std::process::exit(1);
+        }
 
         let mut theme_child: Option<Child> = None;
-        match active.and_then(|name| themes.iter().find(|t| t.name == name)) {
-            Some(theme) if theme.npm => {
+        match dev_theme {
+            Some(theme) => {
                 println!(
                     "🎨 Starting the dev server of theme \"{}\" (Astro) on port {}...",
                     theme.name, self.theme_port
@@ -359,6 +394,30 @@ fn fse_toml_themes() -> Option<toml::Table> {
         toml::Value::Table(table) => Some(table),
         _ => None,
     }
+}
+
+/// The port of a `http://host:port/...` URL — 80/443 when it names none.
+fn url_port(url: &str) -> Option<u16> {
+    let (scheme, rest) = url.split_once("://").unwrap_or(("http", url));
+    let authority = rest.split('/').next()?;
+    match authority.rsplit_once(':') {
+        Some((_, port)) if !port.ends_with(']') => port.parse().ok(),
+        _ => Some(if scheme == "https" { 443 } else { 80 }),
+    }
+}
+
+/// Whether something already accepts connections on `port` of this machine,
+/// over IPv4 or IPv6 — a dev server listening on `::1` only (Astro's
+/// default) wouldn't stop a bind to `127.0.0.1`, but would still answer
+/// `localhost`.
+fn port_taken(port: u16) -> bool {
+    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
+    [
+        SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
+        SocketAddr::from((Ipv6Addr::LOCALHOST, port)),
+    ]
+    .iter()
+    .any(|addr| TcpStream::connect_timeout(addr, Duration::from_millis(300)).is_ok())
 }
 
 /// Every theme folder of `dir` (name order), read from its own `theme.json`.
@@ -672,6 +731,25 @@ mod tests {
         std::fs::write(dir.join("src/lib.rs"), "").unwrap();
         assert_ne!(snapshot(&roots), before);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_theme_port_comes_from_the_dev_server_url() {
+        assert_eq!(url_port("http://localhost:4322"), Some(4322));
+        assert_eq!(url_port("http://localhost:4322/"), Some(4322));
+        assert_eq!(url_port("http://[::1]:5000/x"), Some(5000));
+        assert_eq!(url_port("http://localhost"), Some(80));
+        assert_eq!(url_port("https://themes.example"), Some(443));
+        assert_eq!(url_port("http://localhost:nope"), None);
+    }
+
+    #[test]
+    fn a_port_someone_listens_on_is_taken() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        assert!(port_taken(port));
+        drop(listener);
+        assert!(!port_taken(port));
     }
 
     #[test]
