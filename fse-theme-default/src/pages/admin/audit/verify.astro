@@ -1,0 +1,123 @@
+---
+/**
+ * `POST /admin/audit/verify` (framework audit log, `audit_log.read`): the
+ * result of checking the whole chain — intact or broken, its numbers, and
+ * every problem at the entry where it shows.
+ */
+import { ssr } from "fse-ssr/ssr";
+import Layout from "../../../layouts/Layout.astro";
+import Card from "../../../components/Card.astro";
+import Header from "../../../components/Header.astro";
+import type { AuditVerifyPage } from "../../../types/pages";
+
+const { t, lang_prefix, report, fingerprint } = ssr<AuditVerifyPage>();
+
+const codeLabels = t.audit.verify.codes as Record<string, string>;
+
+const term = "text-xs font-medium text-secondary-500";
+const number = "mt-0.5 text-lg font-semibold text-secondary-900 tabular-nums";
+---
+
+<Layout title={t.audit.verify.title}>
+  <main class="max-w-3xl mx-auto">
+    <Header backlink={`${lang_prefix}/admin/audit`}>{t.audit.verify.title}</Header>
+
+    <div class="flex flex-col gap-6">
+      {report.ok ? (
+        <div class="flex items-start gap-3 px-5 py-4 rounded-xl bg-green-50 border border-green-200" role="status">
+          <svg class="shrink-0 mt-0.5 text-green-700" xmlns="http://www.w3.org/2000/svg" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path><path d="m9 12 2 2 4-4"></path>
+          </svg>
+          <div>
+            <p class="text-base font-semibold text-green-800">{t.audit.verify.ok}</p>
+            <p class="mt-0.5 text-sm text-green-700">{t.audit.verify.ok_desc}</p>
+          </div>
+        </div>
+      ) : (
+        <div class="flex items-start gap-3 px-5 py-4 rounded-xl bg-red-50 border border-red-200" role="alert">
+          <svg class="shrink-0 mt-0.5 text-red-700" xmlns="http://www.w3.org/2000/svg" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path><path d="M12 8v4"></path><path d="M12 16h.01"></path>
+          </svg>
+          <div>
+            <p class="text-base font-semibold text-red-700">{t.audit.verify.broken}</p>
+            <p class="mt-0.5 text-sm text-red-700">{t.audit.verify.broken_desc}</p>
+          </div>
+        </div>
+      )}
+
+      <Card>
+        <dl class="grid grid-cols-2 sm:grid-cols-3 gap-x-6 gap-y-4">
+          <div>
+            <dt class={term}>{t.audit.verify.entries}</dt>
+            <dd class={number}>{report.entries}</dd>
+          </div>
+          <div>
+            <dt class={term}>{t.audit.verify.head}</dt>
+            <dd class={number}>
+              <a class="hover:text-primary-700" href={`${lang_prefix}/admin/audit/${report.head_seq}`}>#{report.head_seq}</a>
+            </dd>
+          </div>
+          <div>
+            <dt class={term}>{t.audit.verify.emptied}</dt>
+            <dd class={number}>{report.emptied}</dd>
+          </div>
+          <div>
+            <dt class={term}>{t.audit.verify.checkpoints}</dt>
+            <dd class={number}>{report.checkpoints}</dd>
+          </div>
+          <div class="col-span-2">
+            <dt class={term}>{t.audit.verify.last_checkpoint}</dt>
+            <dd class="mt-0.5 text-sm text-secondary-900">
+              {report.last_checkpoint_seq !== null ? (
+                <>
+                  <a class="text-lg font-semibold tabular-nums hover:text-primary-700" href={`${lang_prefix}/admin/audit/${report.last_checkpoint_seq}`}>
+                    #{report.last_checkpoint_seq}
+                  </a>
+                  {report.last_checkpoint_at !== null && (
+                    <span class="ml-2 font-mono text-xs text-secondary-500">{report.last_checkpoint_at}</span>
+                  )}
+                </>
+              ) : (
+                <span class="text-lg font-semibold text-secondary-400">{t.audit.verify.none}</span>
+              )}
+            </dd>
+          </div>
+          <div class="col-span-2 sm:col-span-3">
+            <dt class={term}>{t.audit.verify.head_hash}</dt>
+            <dd class="mt-0.5 font-mono text-xs text-secondary-900 break-all">{report.head_hash}</dd>
+          </div>
+        </dl>
+        <p class="text-xs text-secondary-500">{t.audit.verify.limits}</p>
+      </Card>
+
+      {report.problems.length > 0 && (
+        <Card padding={false}>
+          <h2 class="px-6 pt-5 pb-3 text-base font-semibold text-secondary-900">
+            {t.audit.verify.problems}
+            <span class="ml-1 text-sm font-normal text-secondary-500">({report.problems.length})</span>
+          </h2>
+          <ul class="divide-y divide-secondary-100 border-t border-secondary-200">
+            {report.problems.map((problem) => (
+              <li class="flex items-start gap-4 px-6 py-3">
+                <a class="shrink-0 font-mono text-sm text-primary-700 hover:underline" href={`${lang_prefix}/admin/audit/${problem.seq}`}>
+                  #{problem.seq}
+                </a>
+                <div class="min-w-0">
+                  <p class="text-sm font-medium text-red-700">{codeLabels[problem.code] ?? problem.code}</p>
+                  {problem.detail && <p class="mt-0.5 text-xs text-secondary-500 break-words">{problem.detail}</p>}
+                </div>
+              </li>
+            ))}
+          </ul>
+        </Card>
+      )}
+
+      <Card>
+        <div>
+          <p class={term}>{t.audit.verify.fingerprint}</p>
+          <p class="mt-0.5 font-mono text-sm text-secondary-900 break-all">{fingerprint}</p>
+        </div>
+      </Card>
+    </div>
+  </main>
+</Layout>

@@ -1,0 +1,150 @@
+---
+/**
+ * `/admin/audit/settings` (framework audit log, admins): the record
+ * history for readers, the daily digest, the retention per category (a
+ * shortening applies only after `delay_days`, nothing below `min_days`),
+ * and the signing key's fingerprint and public key.
+ */
+import { ssr } from "fse-ssr/ssr";
+import Layout from "../../../layouts/Layout.astro";
+import Card from "../../../components/Card.astro";
+import Header from "../../../components/Header.astro";
+import type { AuditSettingsPage } from "../../../types/pages";
+
+const {
+  t,
+  lang_prefix,
+  history_for_readers,
+  digest,
+  retention,
+  min_days,
+  delay_days,
+  fingerprint,
+  public_key,
+  errors,
+  saved,
+} = ssr<AuditSettingsPage>();
+
+const categories = [
+  { key: "change", label: t.audit.settings.retention_change, help: t.audit.settings.retention_change_help },
+  { key: "access", label: t.audit.settings.retention_access, help: t.audit.settings.retention_access_help },
+] as const;
+
+const inputClass =
+  "w-32 px-3 py-2 text-sm border border-secondary-200 rounded-lg bg-white focus:outline-hidden focus:ring-2 focus:ring-primary-500";
+const checkbox = "mt-1 h-4 w-4 shrink-0 rounded border-secondary-300 accent-primary-600";
+---
+
+<Layout title={t.audit.settings.title}>
+  <main class="max-w-2xl mx-auto">
+    <Header backlink={`${lang_prefix}/admin/audit`}>{t.audit.settings.title}</Header>
+
+    {saved && (
+      <div class="mb-6 px-4 py-3 rounded-lg bg-primary-50 border border-primary-200" role="status">
+        <p class="text-sm font-medium text-primary-700">{t.audit.settings.saved}</p>
+      </div>
+    )}
+    {errors.length > 0 && (
+      <div class="mb-6 px-4 py-3 rounded-lg bg-red-50 border border-red-200" role="alert">
+        <p class="text-sm font-medium text-red-700">{t.audit.settings.invalid}</p>
+      </div>
+    )}
+
+    <form method="post" action={`${lang_prefix}/admin/audit/settings`} data-astro-reload>
+      <Card>
+        <div class="flex flex-col divide-y divide-secondary-100">
+
+          <!-- Record history for readers -->
+          <label class="py-6 first:pt-0 flex items-start gap-3 cursor-pointer">
+            <input type="checkbox" name="history_for_readers" value="true" checked={history_for_readers} class={checkbox} />
+            <span>
+              <span class="block text-base font-semibold text-secondary-900">{t.audit.settings.history_for_readers}</span>
+              <span class="block mt-0.5 text-sm text-secondary-500">{t.audit.settings.history_for_readers_help}</span>
+            </span>
+          </label>
+
+          <!-- Daily digest -->
+          <label class="py-6 flex items-start gap-3 cursor-pointer">
+            <input type="checkbox" name="digest" value="true" checked={digest} class={checkbox} />
+            <span>
+              <span class="block text-base font-semibold text-secondary-900">{t.audit.settings.digest}</span>
+              <span class="block mt-0.5 text-sm text-secondary-500">{t.audit.settings.digest_help}</span>
+            </span>
+          </label>
+
+          <!-- Retention -->
+          <div class="py-6">
+            <h3 class="text-base font-semibold text-secondary-900">{t.audit.settings.retention}</h3>
+            <p class="mt-0.5 text-sm text-secondary-500">{t.audit.settings.retention_help}</p>
+            <p class="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-xs text-secondary-600">
+              <span>{t.audit.settings.minimum}: <span class="font-semibold tabular-nums">{min_days}</span> {t.audit.settings.days}</span>
+              <span>{t.audit.settings.delay}: <span class="font-semibold tabular-nums">{delay_days}</span> {t.audit.settings.days}</span>
+            </p>
+
+            <div class="mt-5 grid gap-6 sm:grid-cols-2">
+              {categories.map((category) => (
+                <div>
+                  <label for={`retention_${category.key}`} class="block text-sm font-medium text-secondary-900">
+                    {category.label}
+                  </label>
+                  <p class="mt-0.5 mb-2 text-xs text-secondary-500">{category.help}</p>
+                  <div class="flex items-center gap-2">
+                    <input
+                      id={`retention_${category.key}`}
+                      name={`retention_${category.key}`}
+                      type="number"
+                      inputmode="numeric"
+                      step="1"
+                      min={min_days}
+                      value={retention[category.key].requested ?? ""}
+                      placeholder={t.audit.settings.forever}
+                      class={inputClass}
+                    />
+                    <span class="text-sm text-secondary-500">{t.audit.settings.days}</span>
+                  </div>
+                  {errors.map((error) => error === category.key && (
+                    <p class="mt-1.5 text-sm text-red-600">{t.audit.settings.below_minimum}</p>
+                  ))}
+                  <p class="mt-2 text-xs text-secondary-600">
+                    {t.audit.settings.in_force}:{" "}
+                    {retention[category.key].in_force !== null ? (
+                      <span class="font-semibold tabular-nums">{retention[category.key].in_force} {t.audit.settings.days}</span>
+                    ) : (
+                      <span class="font-semibold">{t.audit.settings.forever}</span>
+                    )}
+                  </p>
+                  {retention[category.key].pending_from && (
+                    <p class="mt-1 inline-block px-2 py-0.5 text-xs rounded-md bg-amber-50 border border-amber-200 text-amber-800">
+                      {t.audit.settings.pending} {retention[category.key].pending_from}
+                    </p>
+                  )}
+                </div>
+              ))}
+            </div>
+          </div>
+
+          <div class="pt-6">
+            <button type="submit" class="btn-primary">{t.model_ui.save}</button>
+          </div>
+        </div>
+      </Card>
+    </form>
+
+    <Card tailwind="mt-6">
+      <div>
+        <h3 class="text-base font-semibold text-secondary-900">{t.audit.settings.key_title}</h3>
+        <p class="mt-0.5 text-sm text-secondary-500">{t.audit.settings.key_hint}</p>
+        <dl class="mt-4 space-y-3">
+          <div>
+            <dt class="text-xs font-medium text-secondary-500">{t.audit.settings.fingerprint}</dt>
+            <dd class="mt-1 font-mono text-sm font-semibold text-secondary-900 break-all">{fingerprint}</dd>
+          </div>
+          <div>
+            <dt class="text-xs font-medium text-secondary-500">{t.audit.settings.public_key}</dt>
+            <dd class="mt-1 px-3 py-2 rounded-lg bg-secondary-50 border border-secondary-100 font-mono text-xs text-secondary-800 break-all">{public_key}</dd>
+          </div>
+        </dl>
+      </div>
+    </Card>
+  </main>
+</Layout>

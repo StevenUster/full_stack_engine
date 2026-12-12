@@ -4,16 +4,20 @@
  * between "account security" and "delete account". The default shows the
  * account's name, followed by the `settings-sections` slot: every
  * `src/slots/settings-sections/*.astro` of a child theme or a module (a
- * profile, preferences, ...). Their data comes through
- * `page_context("settings", ...)` (app or module), and POST handlers
- * re-render the page with `auth_module::settings_context`. Overriding this
- * file replaces the default and every contribution.
+ * profile, preferences, ...), then — with the audit log — the account's
+ * recent sign-ins and security events (`sign_ins`). Their data comes
+ * through `page_context("settings", ...)` (app or module), and POST
+ * handlers re-render the page with `auth_module::settings_context`.
+ * Overriding this file replaces the default and every contribution.
  */
 import Slot from "fse-ssr/Slot.astro";
 import { ssr } from "fse-ssr/ssr";
 import type { SettingsPage } from "../types/pages";
 
-const { t, first_name, last_name } = ssr<SettingsPage>();
+const { t, first_name, last_name, sign_ins } = ssr<SettingsPage>();
+
+const actionLabels = t.audit.actions as Record<string, string>;
+const reasonLabels = t.audit.reasons as Record<string, string>;
 ---
 
 {(first_name || last_name) && (
@@ -30,3 +34,34 @@ const { t, first_name, last_name } = ssr<SettingsPage>();
 )}
 
 <Slot name="settings-sections" />
+
+{sign_ins !== undefined && sign_ins.length > 0 && (
+<div class="py-6">
+  <h3 class="text-base font-semibold text-secondary-900">
+    {t.audit.account.title}
+  </h3>
+  <p class="text-sm text-secondary-500 mt-0.5">
+    {t.audit.account.desc}
+  </p>
+  <ul class="mt-3 max-h-96 overflow-y-auto divide-y divide-secondary-100 rounded-lg border border-secondary-100">
+    {sign_ins.map((entry) => !entry.emptied && (
+      <li class="px-4 py-2.5">
+        <div class="flex flex-wrap items-baseline justify-between gap-x-3">
+          <span class="text-sm font-medium text-secondary-900">
+            {actionLabels[entry.action] ?? entry.action}
+            {entry.reason && (
+              <span class="font-normal text-secondary-500"> · {reasonLabels[entry.reason] ?? entry.reason}</span>
+            )}
+          </span>
+          <span class="text-xs text-secondary-500 whitespace-nowrap">{entry.at_display}</span>
+        </div>
+        <p class="mt-0.5 text-xs text-secondary-500 truncate" title={entry.user_agent}>
+          <span class="font-mono">{entry.ip}</span>
+          {entry.ip && entry.user_agent && " · "}
+          {entry.user_agent}
+        </p>
+      </li>
+    ))}
+  </ul>
+</div>
+)}

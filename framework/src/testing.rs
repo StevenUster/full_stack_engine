@@ -463,11 +463,15 @@ impl TestApp {
     ///
     /// Without tenancy, or when the tenant's database can't be created.
     pub async fn tenant(&self, slug: &str) -> TestTenant {
-        let tenant = self
-            .registry()
-            .create_bare(slug, slug)
-            .await
-            .unwrap_or_else(|e| panic!("TestApp::tenant({slug}): {e}"));
+        // Provisioning runs inside the signup request in production; here
+        // under a system context, so `on_provision` records like it would.
+        let create = self.registry().create_bare(slug, slug);
+        let tenant = if self.stack.has_audit() {
+            crate::audit::scope(crate::audit::system("system:provision"), create).await
+        } else {
+            create.await
+        }
+        .unwrap_or_else(|e| panic!("TestApp::tenant({slug}): {e}"));
         TestTenant {
             id: tenant.id,
             slug: tenant.slug.clone(),

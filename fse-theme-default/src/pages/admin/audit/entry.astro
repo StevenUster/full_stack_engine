@@ -1,0 +1,281 @@
+---
+/**
+ * `/admin/audit/{seq}` (framework audit log, `audit_log.read`): one entry
+ * of the Protokoll — who, when and how; what it is about; the changed
+ * fields or the recorded values; its raw data; the other entries of the
+ * same request; and the values that link it into the chain.
+ */
+import { ssr } from "fse-ssr/ssr";
+import Layout from "../../../layouts/Layout.astro";
+import Card from "../../../components/Card.astro";
+import Header from "../../../components/Header.astro";
+import type { AuditEntryPage } from "../../../types/pages";
+
+const { t, lang_prefix, entry, same_request, chain } = ssr<AuditEntryPage>();
+
+const actionLabels = t.audit.actions as Record<string, string>;
+const reasonLabels = t.audit.reasons as Record<string, string>;
+const kindLabels = t.audit.kinds as Record<string, string>;
+const viaLabels = t.audit.via as Record<string, string>;
+const roleLabels = t.roles as Record<string, string>;
+
+const term = "text-xs font-medium text-secondary-500";
+const value = "mt-0.5 text-sm text-secondary-900 break-words";
+const heading = "text-base font-semibold text-secondary-900";
+---
+
+<Layout title={t.audit.entry.title}>
+  <main class="max-w-3xl mx-auto">
+    <Header backlink={`${lang_prefix}/admin/audit`}>{t.audit.entry.title} #{entry.seq}</Header>
+
+    <div class="flex flex-col gap-6">
+      <Card>
+        <div>
+          <p class="text-xs font-semibold uppercase tracking-wide text-secondary-400">
+            {kindLabels[entry.kind] ?? entry.kind}
+          </p>
+          {entry.emptied ? (
+            <p class="mt-1 text-lg italic text-secondary-500">{t.audit.emptied}</p>
+          ) : (
+            <h2 class="mt-1 text-lg font-semibold text-secondary-900">
+              {actionLabels[entry.action] ?? entry.action}
+              {entry.table_label && (
+                <span class="font-normal text-secondary-500">
+                  {" · "}{entry.table_label}
+                  {entry.row_id !== null && (
+                    <>
+                      {" · "}
+                      {entry.link ? (
+                        <a class="text-primary-700 hover:underline" href={entry.link}>
+                          {entry.row_title || <>#{entry.row_id}</>}
+                        </a>
+                      ) : (
+                        <span>{entry.row_title || <>#{entry.row_id}</>}</span>
+                      )}
+                    </>
+                  )}
+                </span>
+              )}
+            </h2>
+          )}
+        </div>
+
+        <dl class="grid grid-cols-1 sm:grid-cols-2 gap-x-6 gap-y-4">
+          <div>
+            <dt class={term}>{t.audit.entry.when}</dt>
+            <dd class={value}>
+              {entry.at_display}
+              <span class="block font-mono text-xs text-secondary-400">{entry.at}</span>
+            </dd>
+          </div>
+          {!entry.emptied && (
+            <>
+              <div>
+                <dt class={term}>{t.audit.entry.who}</dt>
+                <dd class={value}>
+                  {entry.actor ? (
+                    entry.actor
+                  ) : entry.actor_email ? (
+                    entry.actor_email
+                  ) : entry.kind === "access" ? (
+                    t.audit.values.empty
+                  ) : (
+                    t.audit.system_actor
+                  )}
+                  {entry.actor_email && entry.actor !== entry.actor_email && (
+                    <span class="block text-xs text-secondary-500 break-all">{entry.actor_email}</span>
+                  )}
+                </dd>
+              </div>
+              <div>
+                <dt class={term}>{t.audit.entry.via}</dt>
+                <dd class={value}>{viaLabels[entry.via] ?? entry.via}</dd>
+              </div>
+              {entry.ip && (
+                <div>
+                  <dt class={term}>{t.audit.entry.ip}</dt>
+                  <dd class={`${value} font-mono`}>{entry.ip}</dd>
+                </div>
+              )}
+              {entry.user_agent && (
+                <div class="sm:col-span-2">
+                  <dt class={term}>{t.audit.entry.user_agent}</dt>
+                  <dd class={`${value} text-xs text-secondary-700 break-all`}>{entry.user_agent}</dd>
+                </div>
+              )}
+              {entry.reason && (
+                <div>
+                  <dt class={term}>{t.audit.entry.reason}</dt>
+                  <dd class={value}>{reasonLabels[entry.reason] ?? entry.reason}</dd>
+                </div>
+              )}
+              {entry.email && (
+                <div>
+                  <dt class={term}>{t.audit.entry.email}</dt>
+                  <dd class={`${value} break-all`}>{entry.email}</dd>
+                </div>
+              )}
+              {entry.role && (
+                <div>
+                  <dt class={term}>{t.audit.entry.role}</dt>
+                  <dd class={value}>{roleLabels[entry.role] ?? entry.role}</dd>
+                </div>
+              )}
+              {entry.request_id && (
+                <div class="sm:col-span-2">
+                  <dt class={term}>{t.audit.entry.request}</dt>
+                  <dd class={value}>
+                    <a class="font-mono text-xs text-primary-700 hover:underline break-all" href={`${lang_prefix}/admin/audit?request=${entry.request_id}`}>
+                      {entry.request_id}
+                    </a>
+                  </dd>
+                </div>
+              )}
+            </>
+          )}
+        </dl>
+
+        {!entry.emptied && entry.table_name && entry.row_id !== null && (
+          <a class="self-start text-sm text-primary-700 hover:underline" href={`${lang_prefix}/admin/audit?table=${entry.table_name}&row=${entry.row_id}`}>
+            {t.audit.entry.record_all}
+          </a>
+        )}
+      </Card>
+
+      {entry.changes.length > 0 && (
+        <Card padding={false}>
+          <h2 class={`${heading} px-6 pt-5 pb-3`}>{t.audit.entry.changes}</h2>
+          <div class="overflow-x-auto">
+            <table class="w-full text-sm">
+              <thead>
+                <tr class="text-left text-secondary-500 border-y border-secondary-200">
+                  <th class="px-6 py-2.5 font-medium">{t.audit.entry.field}</th>
+                  <th class="px-4 py-2.5 font-medium">{t.audit.entry.old}</th>
+                  <th class="px-1 py-2.5" aria-hidden="true"></th>
+                  <th class="px-4 py-2.5 font-medium">{t.audit.entry.new}</th>
+                </tr>
+              </thead>
+              <tbody>
+                {entry.changes.map((change) => (
+                  <tr class="align-top border-b border-secondary-100 last:border-b-0">
+                    <td class="px-6 py-2.5 font-medium text-secondary-900">{change.label}</td>
+                    {change.redacted ? (
+                      <td colspan="3" class="px-4 py-2.5 italic text-secondary-500">{t.audit.values.changed}</td>
+                    ) : (
+                      <>
+                        <td class="px-4 py-2.5 text-secondary-500 whitespace-pre-wrap break-words">{change.old}</td>
+                        <td class="px-1 py-2.5 text-secondary-400" aria-hidden="true">→</td>
+                        <td class="px-4 py-2.5 text-secondary-900 whitespace-pre-wrap break-words">{change.new}</td>
+                      </>
+                    )}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </Card>
+      )}
+
+      {entry.values.length > 0 && (
+        <Card>
+          <div>
+            <h2 class={heading}>{t.audit.entry.values}</h2>
+            <dl class="mt-3 divide-y divide-secondary-100">
+              {entry.values.map((item) => (
+                <div class="grid grid-cols-3 gap-4 py-2 text-sm">
+                  <dt class="text-secondary-500">{item.label}</dt>
+                  <dd class="col-span-2 text-secondary-900 whitespace-pre-wrap break-words">{item.value}</dd>
+                </div>
+              ))}
+            </dl>
+          </div>
+        </Card>
+      )}
+
+      {!entry.emptied && (
+        <details class="bg-white border-[1.5px] border-secondary-200 rounded-xl px-6 py-4">
+          <summary class="cursor-pointer text-sm font-semibold text-secondary-900">{t.audit.entry.data}</summary>
+          <pre data-audit-json class="mt-3 p-3 max-h-96 overflow-auto rounded-lg bg-secondary-50 border border-secondary-100 font-mono text-xs text-secondary-800 whitespace-pre-wrap break-all">{entry.detail}</pre>
+        </details>
+      )}
+
+      {same_request.length > 0 && (
+        <Card>
+          <div>
+            <h2 class={heading}>{t.audit.entry.same_request}</h2>
+            <ul class="mt-3 divide-y divide-secondary-100 rounded-lg border border-secondary-100">
+              {same_request.map((other) => (
+                <li>
+                  <a class="flex items-baseline justify-between gap-3 px-4 py-2 text-sm hover:bg-secondary-50" href={`${lang_prefix}/admin/audit/${other.seq}`}>
+                    <span class="min-w-0 text-secondary-900">
+                      <span class="font-mono text-xs text-secondary-400">#{other.seq}</span>
+                      {" "}
+                      {other.emptied ? (
+                        <span class="italic text-secondary-500">{t.audit.emptied}</span>
+                      ) : (
+                        <>
+                          {actionLabels[other.action] ?? other.action}
+                          {other.table_label && <span class="text-secondary-500"> · {other.table_label}</span>}
+                          {other.row_title && <span class="text-secondary-500"> · {other.row_title}</span>}
+                        </>
+                      )}
+                    </span>
+                    <span class="shrink-0 text-xs text-secondary-500">{other.at_display}</span>
+                  </a>
+                </li>
+              ))}
+            </ul>
+          </div>
+        </Card>
+      )}
+
+      <Card>
+        <div>
+          <h2 class={heading}>{t.audit.entry.chain}</h2>
+          <p class="mt-1 text-sm text-secondary-500">{t.audit.entry.chain_help}</p>
+          <dl class="mt-4 space-y-3">
+            <div>
+              <dt class={term}>{t.audit.entry.seq}</dt>
+              <dd class="mt-0.5 font-mono text-xs text-secondary-900">{chain.seq}</dd>
+            </div>
+            <div>
+              <dt class={term}>{t.audit.entry.hash}</dt>
+              <dd class="mt-0.5 font-mono text-xs text-secondary-900 break-all">{chain.hash}</dd>
+            </div>
+            <div>
+              <dt class={term}>{t.audit.entry.prev_hash}</dt>
+              <dd class="mt-0.5 font-mono text-xs text-secondary-900 break-all">{chain.prev_hash}</dd>
+            </div>
+            <div>
+              <dt class={term}>{t.audit.entry.content_hash}</dt>
+              <dd class="mt-0.5 font-mono text-xs text-secondary-900 break-all">{chain.content_hash}</dd>
+            </div>
+            {chain.pruned_by !== null && (
+              <div>
+                <dt class={term}>{t.audit.entry.pruned_by}</dt>
+                <dd class="mt-0.5 text-sm">
+                  <a class="font-mono text-xs text-primary-700 hover:underline" href={`${lang_prefix}/admin/audit/${chain.pruned_by}`}>
+                    #{chain.pruned_by}
+                  </a>
+                </dd>
+              </div>
+            )}
+          </dl>
+        </div>
+      </Card>
+    </div>
+  </main>
+
+  <script>
+    // The raw data arrives as compact JSON: indent it for reading.
+    document.addEventListener("astro:page-load", () => {
+      for (const pre of document.querySelectorAll<HTMLElement>("[data-audit-json]")) {
+        try {
+          pre.textContent = JSON.stringify(JSON.parse(pre.textContent ?? ""), null, 2);
+        } catch {
+          // Not JSON: leave it as it is.
+        }
+      }
+    });
+  </script>
+</Layout>

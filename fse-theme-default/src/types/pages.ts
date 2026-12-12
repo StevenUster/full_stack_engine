@@ -3,6 +3,8 @@
  * mirrors what the framework's auth module renders.
  */
 
+import type { AuditEntry } from "../types";
+
 export interface TableHeader {
   /** Column heading shown to the user. */
   title: string;
@@ -84,6 +86,9 @@ export interface SettingsPage {
   error?: string;
   email_success?: string;
   email_error?: string;
+  /** With the audit log: the account's own sign-ins and security events,
+   * newest first (missing without it). */
+  sign_ins?: AuditEntry[];
 }
 
 /** `/admin/settings` (framework `settings` module). */
@@ -91,6 +96,95 @@ export interface AdminSettingsPage {
   maintenance_enabled: boolean;
   /** Holds `admin_settings.write`: may change settings. */
   can_write: boolean;
+}
+
+/** `admin/audit` — the Protokoll (`audit_log.read`). */
+export interface AuditListPage {
+  /** Newest first. */
+  entries: AuditEntry[];
+  total: number;
+  page: number;
+  total_pages: number;
+  has_prev: boolean;
+  has_next: boolean;
+  prev_page: number;
+  next_page: number;
+  /** The active filters (`""` = unset). */
+  filters: {
+    kind: string;
+    actor: string;
+    table: string;
+    row: string;
+    from: string;
+    to: string;
+    q: string;
+    request: string;
+  };
+  /** The active filters as `&key=value…`, to append to page links. */
+  query: string;
+  /** The areas (tables) the log has entries for. */
+  tables: { name: string; value: string }[];
+  /** Everyone the log has entries by. */
+  actors: { name: string; value: string }[];
+  /** May open the settings (admins). */
+  can_settings: boolean;
+}
+
+/** `admin/audit/entry` — one entry of the Protokoll. */
+export interface AuditEntryPage {
+  entry: AuditEntry;
+  /** The other entries the same request wrote. */
+  same_request: AuditEntry[];
+  /** What links the entry into the chain. */
+  chain: {
+    seq: number;
+    hash: string;
+    prev_hash: string;
+    content_hash: string;
+    /** The prune entry that emptied this one. */
+    pruned_by: number | null;
+  };
+}
+
+/** `admin/audit/verify` — the result of checking the whole chain. */
+export interface AuditVerifyPage {
+  report: {
+    ok: boolean;
+    entries: number;
+    head_seq: number;
+    head_hash: string;
+    checkpoints: number;
+    last_checkpoint_seq: number | null;
+    last_checkpoint_at: string | null;
+    emptied: number;
+    /** `code`: gap, link, hash, content, emptied, prune, checkpoint, key, genesis. */
+    problems: { seq: number; code: string; detail: string }[];
+  };
+  fingerprint: string;
+  public_key: string;
+}
+
+/** One retention category on `admin/audit/settings` (days; null = forever). */
+export interface AuditRetention {
+  /** The value the admin set (pending or in force). */
+  requested: number | null;
+  in_force: number | null;
+  /** A shortening's start (YYYY-MM-DD) while it waits. */
+  pending_from: string | null;
+}
+
+/** `admin/audit/settings` (admins). */
+export interface AuditSettingsPage {
+  history_for_readers: boolean;
+  digest: boolean;
+  retention: { change: AuditRetention; access: AuditRetention };
+  min_days: number;
+  delay_days: number;
+  fingerprint: string;
+  public_key: string;
+  /** Categories whose retention input was invalid. */
+  errors: ("change" | "access")[];
+  saved: boolean;
 }
 
 export interface ErrorPage {

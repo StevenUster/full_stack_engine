@@ -122,6 +122,84 @@ export interface ModelFormPage {
   parent: ParentContext | null;
   /** Rows of other models (and modules) pointing at this one. */
   related: RelatedPanel[];
+  /** The record's latest audit entries — missing when the app has no
+   * audit log or the user may not see it. */
+  history?: AuditHistory;
+}
+
+/** One changed field of an audit entry. */
+export interface AuditChange {
+  field: string;
+  /** `models.<table>.fields.<field>`, else the humanized name. */
+  label: string;
+  /** The values as shown (`audit.values.*` for yes/no/empty). */
+  old: string;
+  new: string;
+  /** A secret-looking, hidden or json column: only that it changed. */
+  redacted: boolean;
+}
+
+/** One recorded value of a created or deleted row. */
+export interface AuditValue {
+  field: string;
+  label: string;
+  value: string;
+}
+
+/**
+ * One entry of the audit log (Protokoll), as the framework's pages show
+ * it. An emptied entry (`emptied`: its content was removed after the
+ * retention) holds only `seq`, `at`, `at_display`, `kind` and an empty
+ * `action`, `actor`, `summary`, `changes` and `values` — check `emptied`
+ * before reading anything else.
+ */
+export interface AuditEntry {
+  seq: number;
+  /** RFC 3339, UTC. */
+  at: string;
+  /** `at` in local time, formatted for the request's language. */
+  at_display: string;
+  kind: "change" | "access" | "system" | "chain";
+  /** `create`, `update`, `sign_in`, … — label: `t.audit.actions[action]`. */
+  action: string;
+  actor_id: number | null;
+  /** The actor's name, else email; "" when there is none. */
+  actor: string;
+  actor_email: string;
+  /** `web`, `api`, `command:<name>`, `cron:<job>`, `system`. */
+  via: string;
+  request_id: string;
+  ip: string;
+  user_agent: string;
+  table_name: string;
+  /** `models.<table>.title`, else the humanized table name. */
+  table_label: string;
+  row_id: number | null;
+  row_title: string;
+  /** The record's page; "" when there is none (deleted, nested). */
+  link: string;
+  changes: AuditChange[];
+  /** Every recorded value (create, delete). */
+  values: AuditValue[];
+  /** The changed fields' labels, comma-separated. */
+  summary: string;
+  /** Why a sign-in failed or was refused — label: `t.audit.reasons[reason]`. */
+  reason: string;
+  email: string;
+  role: string;
+  /** The entry's data, as JSON text. */
+  detail: string;
+  emptied: boolean;
+}
+
+/** `history` on a record page. */
+export interface AuditHistory {
+  /** Newest first. */
+  entries: AuditEntry[];
+  /** The user may open the whole Protokoll (`audit_log.read`). */
+  all: boolean;
+  /** The Protokoll, filtered on this record. */
+  link: string;
 }
 
 /**
@@ -185,6 +263,8 @@ export interface SessionUser {
   can_read_users: boolean;
   /** Holds `admin_settings.read`: may open `/admin/settings`. */
   can_admin_settings: boolean;
+  /** With the audit log: holds `audit_log.read`, may open `/admin/audit`. */
+  can_audit?: boolean;
 }
 
 /** Context keys every page receives, whatever renders it. */

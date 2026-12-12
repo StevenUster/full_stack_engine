@@ -1,0 +1,231 @@
+---
+/**
+ * `/admin/audit` (framework audit log, `audit_log.read`): the Protokoll —
+ * every change, access and system event, newest first. Filters post back
+ * to the same URL (GET); page links carry the active filters (`query`).
+ * Each row opens its entry (`/admin/audit/{seq}`); the record it is about
+ * links to the record's page when it still has one.
+ */
+import { ssr } from "fse-ssr/ssr";
+import Layout from "../../layouts/Layout.astro";
+import type { AuditListPage } from "../../types/pages";
+
+const {
+  t,
+  lang_prefix,
+  entries,
+  total,
+  page,
+  total_pages,
+  has_prev,
+  has_next,
+  prev_page,
+  next_page,
+  filters,
+  query,
+  tables,
+  actors,
+  can_settings,
+} = ssr<AuditListPage>();
+
+// Locale lookups with an SSR value as the key, falling back to the code.
+const actionLabels = t.audit.actions as Record<string, string>;
+const reasonLabels = t.audit.reasons as Record<string, string>;
+const kindLabels = t.audit.kinds as Record<string, string>;
+const viaLabels = t.audit.via as Record<string, string>;
+const roleLabels = t.roles as Record<string, string>;
+
+const kinds = ["change", "access", "system", "chain"] as const;
+const field =
+  "h-9 px-3 text-sm border border-secondary-200 rounded-lg bg-white text-secondary-800 focus:outline-hidden focus:ring-2 focus:ring-primary-500";
+const label = "flex flex-col gap-1 text-xs font-medium text-secondary-500";
+---
+
+<Layout title={t.audit.title}>
+  <main>
+    <div class="mb-6 flex flex-col sm:flex-row sm:items-start justify-between gap-4">
+      <div class="min-w-0">
+        <h1 class="section-title">{t.audit.title}</h1>
+        <p class="mt-2 max-w-2xl text-sm text-secondary-500">{t.audit.intro}</p>
+      </div>
+      <div class="flex flex-wrap items-center gap-2 shrink-0">
+        <form method="post" action={`${lang_prefix}/admin/audit/verify`} data-astro-reload>
+          <button type="submit" class="btn-primary">
+            <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path><path d="m9 12 2 2 4-4"></path>
+            </svg>
+            {t.audit.verify.button}
+          </button>
+        </form>
+        <a class="btn-secondary" href={`${lang_prefix}/admin/audit/export`} download data-astro-reload>
+          <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M12 3v12"></path><path d="m7 10 5 5 5-5"></path><path d="M5 21h14"></path>
+          </svg>
+          {t.audit.export}
+        </a>
+        {can_settings && (
+          <a class="btn-ghost" href={`${lang_prefix}/admin/audit/settings`}>{t.audit.settings.button}</a>
+        )}
+      </div>
+    </div>
+
+    <div class="bg-white border border-secondary-200 rounded-xl overflow-hidden">
+      <form method="get" class="flex flex-wrap items-end gap-3 p-4 border-b border-secondary-200">
+        <label class={label}>
+          {t.audit.filters.kind}
+          <select name="kind" class={field}>
+            <option value="">{t.audit.filters.all}</option>
+            {kinds.map((kind) => (
+              <option value={kind} selected={filters.kind === kind}>{t.audit.kinds[kind]}</option>
+            ))}
+          </select>
+        </label>
+        <label class={label}>
+          {t.audit.filters.actor}
+          <select name="actor" class={`${field} max-w-48`}>
+            <option value="">{t.audit.filters.all}</option>
+            {actors.map((actor) => (
+              <option value={actor.value} selected={filters.actor === actor.value}>{actor.name}</option>
+            ))}
+          </select>
+        </label>
+        <label class={label}>
+          {t.audit.filters.area}
+          <select name="table" class={`${field} max-w-48`}>
+            <option value="">{t.audit.filters.all}</option>
+            {tables.map((table) => (
+              <option value={table.value} selected={filters.table === table.value}>{table.name}</option>
+            ))}
+          </select>
+        </label>
+        <label class={label}>
+          {t.audit.filters.from}
+          <input type="date" name="from" value={filters.from} class={field} />
+        </label>
+        <label class={label}>
+          {t.audit.filters.to}
+          <input type="date" name="to" value={filters.to} class={field} />
+        </label>
+        <input
+          type="search"
+          name="q"
+          value={filters.q}
+          placeholder={t.audit.filters.search}
+          aria-label={t.audit.filters.search}
+          class={`${field} flex-1 min-w-40`}
+        />
+        {filters.row && <input type="hidden" name="row" value={filters.row} />}
+        {filters.request && <input type="hidden" name="request" value={filters.request} />}
+        <div class="flex items-center gap-2">
+          <button class="btn-secondary h-9 py-0" type="submit">{t.audit.filters.apply}</button>
+          <a class="btn-ghost h-9 py-0" href={`${lang_prefix}/admin/audit`}>{t.audit.filters.reset}</a>
+        </div>
+        {filters.row && (
+          <p class="basis-full text-xs text-secondary-500">
+            <span class="px-2 py-0.5 rounded-full bg-secondary-100 border border-secondary-200 text-secondary-700">
+              {t.audit.filters.record} · #{filters.row}
+            </span>
+          </p>
+        )}
+        {filters.request && (
+          <p class="basis-full text-xs text-secondary-500">
+            <span class="px-2 py-0.5 rounded-full bg-secondary-100 border border-secondary-200 text-secondary-700 font-mono break-all">
+              {t.audit.filters.request} · {filters.request}
+            </span>
+          </p>
+        )}
+      </form>
+
+      <div class="overflow-x-auto">
+        <table class="w-full text-sm">
+          <thead>
+            <tr class="text-left text-secondary-500 border-b border-secondary-200">
+              <th class="px-4 py-3 font-medium">{t.audit.columns.time}</th>
+              <th class="px-4 py-3 font-medium">{t.audit.columns.who}</th>
+              <th class="px-4 py-3 font-medium">{t.audit.columns.what}</th>
+              <th class="px-4 py-3 font-medium">{t.audit.columns.details}</th>
+              <th class="px-4 py-3 font-medium">{t.audit.columns.address}</th>
+            </tr>
+          </thead>
+          <tbody>
+            {entries.map((entry) => (
+              <tr class="align-top border-b border-secondary-100 last:border-b-0 hover:bg-secondary-50">
+                <td class="px-4 py-3 whitespace-nowrap">
+                  <a class="font-medium text-secondary-900 hover:text-primary-700" href={`${lang_prefix}/admin/audit/${entry.seq}`}>
+                    {entry.at_display}
+                  </a>
+                  <span class="block text-xs text-secondary-400">
+                    #{entry.seq} · {kindLabels[entry.kind] ?? entry.kind}
+                  </span>
+                </td>
+                {entry.emptied ? (
+                  <td colspan="4" class="px-4 py-3 italic text-secondary-400">{t.audit.emptied}</td>
+                ) : (
+                  <>
+                    <td class="px-4 py-3">
+                      {entry.actor ? (
+                        <span class="text-secondary-900">{entry.actor}</span>
+                      ) : entry.actor_email ? (
+                        <span class="text-secondary-900">{entry.actor_email}</span>
+                      ) : entry.kind === "access" ? (
+                        <span class="text-secondary-400">{t.audit.values.empty}</span>
+                      ) : (
+                        <span class="text-secondary-500">{t.audit.system_actor}</span>
+                      )}
+                      {entry.via !== "web" && (
+                        <span class="block text-xs text-secondary-400">{viaLabels[entry.via] ?? entry.via}</span>
+                      )}
+                    </td>
+                    <td class="px-4 py-3">
+                      <span class="font-medium text-secondary-900">{actionLabels[entry.action] ?? entry.action}</span>
+                      {entry.table_label && (
+                        <span class="block text-xs text-secondary-500">
+                          {entry.table_label}
+                          {entry.row_id !== null && (
+                            <>
+                              {" · "}
+                              {entry.link ? (
+                                <a class="text-primary-700 hover:underline" href={entry.link}>
+                                  {entry.row_title || <>#{entry.row_id}</>}
+                                </a>
+                              ) : (
+                                <span>{entry.row_title || <>#{entry.row_id}</>}</span>
+                              )}
+                            </>
+                          )}
+                        </span>
+                      )}
+                    </td>
+                    <td class="px-4 py-3 text-secondary-700">
+                      {entry.summary && <span class="block max-w-sm line-clamp-2">{entry.summary}</span>}
+                      {entry.reason && <span class="block">{reasonLabels[entry.reason] ?? entry.reason}</span>}
+                      {entry.role && <span class="block text-xs text-secondary-500">{roleLabels[entry.role] ?? entry.role}</span>}
+                      {entry.email && <span class="block text-xs text-secondary-500 break-all">{entry.email}</span>}
+                    </td>
+                    <td class="px-4 py-3 whitespace-nowrap font-mono text-xs text-secondary-500">{entry.ip}</td>
+                  </>
+                )}
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      {entries.length === 0 && (
+        <p class="p-6 text-sm text-secondary-500">{t.audit.no_entries}</p>
+      )}
+
+      <div class="flex items-center justify-between gap-4 p-4 border-t border-secondary-200 text-sm text-secondary-500">
+        <span>{total} {t.audit.entries}</span>
+        <div class="flex items-center gap-2">
+          {has_prev && (
+            <a class="btn-ghost" href={`?page=${prev_page}${query}`}>{t.model_ui.prev}</a>
+          )}
+          {total_pages > 1 && <span>{page} / {total_pages}</span>}
+          {has_next && (
+            <a class="btn-ghost" href={`?page=${next_page}${query}`}>{t.model_ui.next}</a>
+          )}
+        </div>
+      </div>
+    </div>
+  </main>
+</Layout>

@@ -1555,7 +1555,12 @@ impl FrameworkApp {
 
         let module_locale_dirs: Vec<&Dir> = self.modules.iter().filter_map(|m| m.locales).collect();
         let locales = i18n::resolve_locales(
-            i18n::build_locales_with(&module_locale_dirs, self.locales_dir, tenancy.is_some()),
+            i18n::build_locales_with(
+                &module_locale_dirs,
+                self.locales_dir,
+                tenancy.is_some(),
+                self.audit_runtime.is_some(),
+            ),
             self.locale_selector.default_lang(),
         );
         let known_langs: Vec<String> = locales.keys().cloned().collect();
