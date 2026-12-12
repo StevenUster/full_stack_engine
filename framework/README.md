@@ -138,6 +138,17 @@ reach, and every write checks the row (old and new) against the write reach.
 Opt-in — apps without a loader are unchanged. See
 [grants](https://github.com/StevenUster/full_stack_engine/blob/main/docs/grants.md).
 
+## Audit log
+
+`.audit_log(AuditLog::default())` records who changed what (old → new, in
+the same transaction as the change), who came in, who was refused or
+failed, and what the system did — in a tamper-evident chain per database:
+append-only by trigger, every entry hashed with its predecessor, signed
+checkpoints, an optional digest mail. `/admin/audit` reads, checks and
+exports it; record pages show their history. Retention can only empty old
+content, never the chain. See
+[audit](https://github.com/StevenUster/full_stack_engine/blob/main/docs/audit.md).
+
 ## Batteries
 
 Auth module (login, registration, email verification, password reset,

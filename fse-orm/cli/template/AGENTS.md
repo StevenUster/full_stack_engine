@@ -159,6 +159,7 @@ the message; cross-model mistakes fail at boot (and in `cargo test`).
 | `scoped_by = col` | each row belongs to one scope (`col`: NOT NULL FK to an `access_scope` model); grants reach rows through it — §14. On a nested model: the row's own scope inside its parent |
 | `scoped_through = Child` | rows belong to one or more scopes through `Child` (`parent = this, scoped_by = col`, one row per scope): visible through any, changeable through all; the create form names the first scope — §14 |
 | `no_grants` | data never grants this model's permissions (an app's own role/assignment tables) — §14 |
+| `no_audit` | changes to this model stay out of the audit log — §15 |
 
 ### `#[ui(...)]` on a column
 
@@ -954,3 +955,37 @@ pub struct ItemCompany { /* item_id, legal_entity_id (create_only), company-spec
   form re-renders with `still_referenced`) — deactivate such rows instead.
 - Test it like any rule: insert assignments, sign in as a member, assert
   what each scope sees and may change.
+
+---
+
+## 15. Audit log — who changed what, who came in (`.audit_log(...)`)
+
+```rust
+FrameworkApp::new()
+    .models::<AppRole>()
+    .audit_log(AuditLog::default())   // needs AUDIT_SIGNING_KEY outside dev (`./app audit-keygen`)
+```
+
+- Every generated create/update/delete (values, old → new, the whole row),
+  row action and link is recorded — create/update/delete in the same
+  transaction as the change. Secret-looking, `hidden` and json/blob columns
+  only as "changed". `#[model(no_audit)]` keeps a model out.
+- The framework records sign-ins (address, browser), failed and refused
+  ones (a member's failed portal login also in each of its tenants),
+  sign-outs, password/e-mail changes, invitations, removals, access-level
+  changes, settings, exports. Page views are not recorded.
+- Your own writes: `audit::record(&db, Entry::change("…").on("orders", id).by(user.id()).data(json!({…})))`,
+  or `audit::record_in(&mut tx, …)` inside your `begin_immediate` transaction.
+- `/admin/audit` (permission `audit_log.read`, grantable): the log, an
+  entry, "check" (verify), export (JSON Lines). `/admin/audit/settings`
+  (admins): record history for readers, digest mail, retention (≥ 90 days,
+  a shortening applies 30 days later). Record pages show their history
+  (`history`); the portal's `/settings` an account's sign-ins (`sign_ins`).
+- Tamper-evident: an append-only hash chain per database (triggers refuse
+  edits), checkpoints signed with `AUDIT_SIGNING_KEY` (keep it out of the
+  database and its backups; old public keys in `AUDIT_PREVIOUS_PUBLIC_KEYS`),
+  an optional daily digest mail (per tenant; `AUDIT_DIGEST_TO` for the
+  operator). `./app audit-verify [chain…]`, `./app audit-verify --file
+  export.jsonl`, `./app audit-checkpoint`. Full design: `docs/audit.md`.
+- Test it: `TestApp` gives the log a key of its own; read `fse_audit_log`
+  (or `/admin/audit`) and run `app.run_command("audit-verify", &[])`.

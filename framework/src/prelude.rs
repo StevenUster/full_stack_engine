@@ -4,6 +4,8 @@ pub use crate::{
     FrameworkApp,
     RenderError,
     RenderTplExt,
+    // The audit log (`.audit_log(AuditLog::default())`, `audit::record`).
+    audit::{self, AuditLog},
     // `*_async` in handlers and other async code (Argon2 on the blocking
     // pool); the plain pair only in synchronous code — see `auth`.
     auth::{
