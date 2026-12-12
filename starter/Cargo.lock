@@ -1245,14 +1245,14 @@ dependencies = [
 
 [[package]]
 name = "fse-theme-default"
-version = "0.7.3"
+version = "0.8.0"
 dependencies = [
  "include_dir",
 ]
 
 [[package]]
 name = "full_stack_engine"
-version = "14.3.3"
+version = "14.4.0"
 dependencies = [
  "actix-cors",
  "actix-files",
@@ -1283,6 +1283,7 @@ dependencies = [
  "qrcode",
  "rand 0.9.5",
  "reqwest",
+ "ring",
  "rust-argon2",
  "secrecy",
  "serde",
@@ -1304,7 +1305,7 @@ dependencies = [
 
 [[package]]
 name = "full_stack_engine_macros"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "fse-schema",
  "proc-macro2",
