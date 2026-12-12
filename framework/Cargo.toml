@@ -165,6 +165,8 @@ tokio = { version = "1", features = ["sync", "time", "rt"] }
 # stored as their SHA-256, so a leaked database or backup holds no working
 # links. Already in the tree through sqlx.
 sha2 = "0.10.9"
+# The audit log's signed checkpoints (Ed25519); already built for rustls.
+ring = "0.17.14"
 # CIDR ranges for `TRUSTED_PROXIES` (see `rate_limiter::TrustedProxies`).
 # Already in the tree through reqwest/hyper-util.
 ipnet = "2.12.2"

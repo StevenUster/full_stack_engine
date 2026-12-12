@@ -1415,6 +1415,7 @@ dependencies = [
  "qrcode",
  "rand 0.9.5",
  "reqwest",
+ "ring",
  "rust-argon2",
  "secrecy",
  "sentry",

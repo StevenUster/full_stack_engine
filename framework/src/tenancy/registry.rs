@@ -53,6 +53,8 @@ pub(crate) struct TenantRegistry {
     protocol: String,
     /// `DOMAIN` as configured, port included (`app.localhost:8080`).
     domain: String,
+    /// Every tenant database gets the audit log's chain.
+    audit: bool,
 }
 
 /// The registry `tenancy::tenants()` reads — set once by `FrameworkApp::run`.
@@ -98,12 +100,19 @@ impl TenantRegistry {
             unavailable: Mutex::new(HashSet::new()),
             protocol: protocol.to_string(),
             domain: domain.to_string(),
+            audit: false,
         }
     }
 
     /// The same registry, running `hook` for every new tenant.
     pub(crate) fn with_on_provision(mut self, hook: Option<super::ProvisionFn>) -> Self {
         self.on_provision = hook;
+        self
+    }
+
+    /// Gives every tenant database the audit log's chain.
+    pub(crate) fn with_audit(mut self, on: bool) -> Self {
+        self.audit = on;
         self
     }
 
@@ -262,10 +271,16 @@ impl TenantRegistry {
     /// Brings tenant `pool` to the app's schema.
     async fn migrate(&self, pool: &SqlitePool) -> Result<(), String> {
         match &self.schema {
-            Some(Schema::Migrator(migrator)) => crate::migrate_on(pool, migrator).await,
-            Some(Schema::Hook(hook)) => hook(pool.clone()).await,
-            None => Ok(()),
+            Some(Schema::Migrator(migrator)) => crate::migrate_on(pool, migrator).await?,
+            Some(Schema::Hook(hook)) => hook(pool.clone()).await?,
+            None => {}
         }
+        if self.audit {
+            crate::audit::ensure_schema(pool)
+                .await
+                .map_err(|e| format!("creating the audit log: {e}"))?;
+        }
+        Ok(())
     }
 
     /// Migrates every active tenant's database. One that fails is logged and

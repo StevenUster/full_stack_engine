@@ -76,6 +76,8 @@ pub struct CommandCtx {
     pub(crate) configs: Vec<ParsedConfig>,
     /// The tenants, in an app with tenancy.
     pub(crate) tenancy: Option<Arc<crate::tenancy::registry::TenantRegistry>>,
+    /// The audit log, when the app has one.
+    pub(crate) audit: Option<Arc<crate::audit::Audit>>,
 }
 
 impl CommandCtx {

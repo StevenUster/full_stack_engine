@@ -273,7 +273,7 @@ impl Tenancy {
     }
 }
 
-fn admin_roles<R: Role>() -> Vec<&'static str> {
+pub(crate) fn admin_roles<R: Role>() -> Vec<&'static str> {
     R::all()
         .iter()
         .filter(|role| role.is_admin())

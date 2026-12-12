@@ -151,19 +151,21 @@ pub(crate) fn client_ip(req: &ServiceRequest) -> Result<IpAddr, KeyError> {
 
 /// [`client_ip`] for a handler, which has an [`HttpRequest`].
 pub(crate) fn client_ip_of(req: &HttpRequest) -> Result<IpAddr, KeyError> {
-    let peer = req
-        .peer_addr()
-        .map(|socket| socket.ip().to_canonical())
-        .ok_or(KeyError("could not determine the client address"))?;
+    client_addr_of(req)
+        .map(bucket)
+        .ok_or(KeyError("could not determine the client address"))
+}
 
-    let ip = match req.app_data::<TrustedProxies>() {
+/// The client's own address — [`client_ip_of`] without the IPv6 `/56`
+/// bucketing, for the audit log.
+pub(crate) fn client_addr_of(req: &HttpRequest) -> Option<IpAddr> {
+    let peer = req.peer_addr().map(|socket| socket.ip().to_canonical())?;
+    Some(match req.app_data::<TrustedProxies>() {
         Some(trusted) if trusted.contains(peer) => {
             forwarded_client(req.headers(), trusted).unwrap_or(peer)
         }
         _ => peer,
-    };
-
-    Ok(bucket(ip))
+    })
 }
 
 /// The client a trusted proxy reported, or `None` when it reported nothing

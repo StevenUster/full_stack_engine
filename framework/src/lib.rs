@@ -17,6 +17,7 @@ use tokio_cron_scheduler::JobScheduler;
 use tracing::{debug, error, info, warn};
 use tracing_actix_web::{RequestId, TracingLogger};
 
+pub mod audit;
 pub mod auth;
 pub mod auth_module;
 pub mod config;
@@ -515,6 +516,11 @@ pub struct FrameworkApp {
     grants_loader: grants::GrantsLoader,
     /// The app's hand-written permissions, for the grants catalog.
     permissions: Vec<&'static str>,
+    /// [`FrameworkApp::audit_log`], and the audit log it resolves to at boot.
+    audit: Option<audit::AuditLog>,
+    audit_runtime: Option<std::sync::Arc<audit::Audit>>,
+    /// `as_str()` of every admin role (from [`FrameworkApp::models`]).
+    admin_roles: Option<fn() -> Vec<&'static str>>,
 }
 
 impl Default for FrameworkApp {
@@ -551,6 +557,9 @@ impl FrameworkApp {
             tenancy: None,
             grants_loader: grants::GrantsLoader::default(),
             permissions: Vec::new(),
+            audit: None,
+            audit_runtime: None,
+            admin_roles: None,
         }
     }
 
@@ -763,7 +772,37 @@ impl FrameworkApp {
                 .iter()
                 .any(|role| !role.is_admin() && role.has_permission(permission))
         });
+        self.admin_roles = Some(tenancy::admin_roles::<R>);
         self
+    }
+
+    /// Turns on the audit log: every generated change (old → new), every
+    /// sign-in, refused or failed attempt and access change, and what the
+    /// system does, in a tamper-evident chain per database — read on
+    /// `/admin/audit` with `audit_log.read`, a record's own history on its
+    /// page. Needs `AUDIT_SIGNING_KEY` outside dev. See [`audit`].
+    ///
+    /// ```ignore
+    /// FrameworkApp::new().models::<AppRole>().audit_log(AuditLog::default())
+    /// ```
+    #[must_use]
+    pub fn audit_log(mut self, log: audit::AuditLog) -> Self {
+        self.audit = Some(log);
+        self
+    }
+
+    /// The audit log this app runs with, resolved once (key from the
+    /// builder or the environment; a made-up one in dev and tests).
+    pub(crate) fn resolve_audit(
+        &mut self,
+        lenient: bool,
+    ) -> Result<Option<std::sync::Arc<audit::Audit>>, String> {
+        if self.audit_runtime.is_none()
+            && let Some(log) = self.audit.clone()
+        {
+            self.audit_runtime = Some(std::sync::Arc::new(audit::Audit::resolve(log, lenient)?));
+        }
+        Ok(self.audit_runtime.clone())
     }
 
     /// Permissions from data: `load` returns what the signed-in user's rows
@@ -891,6 +930,14 @@ impl FrameworkApp {
         let platform = tenancy::platform::open(&tenancy_cfg.platform_database_url)
             .await
             .unwrap_or_else(|err| fail(err));
+        let audit = self.audit_runtime.is_some();
+        if audit {
+            audit::ensure_schema(&platform).await.unwrap_or_else(|err| {
+                fail(format!(
+                    "creating the audit log in the platform database: {err}"
+                ))
+            });
+        }
         auth_module::bootstrap_admin::<structs::DefaultRole>(platform.clone())
             .await
             .unwrap_or_else(|err| fail(format!("Creating the platform operator failed: {err}")));
@@ -911,7 +958,8 @@ impl FrameworkApp {
                 &cfg.protocol,
                 &cfg.domain,
             )
-            .with_on_provision(on_provision),
+            .with_on_provision(on_provision)
+            .with_audit(audit),
         );
         registry
             .migrate_all()
@@ -946,11 +994,28 @@ impl FrameworkApp {
     /// own (`maintenance`). An app command shadows a module's or the
     /// framework's of the same name; the first module wins between modules.
     pub(crate) fn all_commands(&self) -> Vec<modules::Command> {
-        const BUILT_IN: [modules::Command; 1] = [modules::Command {
-            name: "maintenance",
-            about: "Turn maintenance mode on or off: maintenance on|off|status",
-            run: maintenance::command,
-        }];
+        const BUILT_IN: [modules::Command; 4] = [
+            modules::Command {
+                name: "maintenance",
+                about: "Turn maintenance mode on or off: maintenance on|off|status",
+                run: maintenance::command,
+            },
+            modules::Command {
+                name: "audit-verify",
+                about: "Check the audit log: audit-verify [chain ...] | audit-verify --file export.jsonl",
+                run: audit::commands::verify,
+            },
+            modules::Command {
+                name: "audit-checkpoint",
+                about: "Sign the audit log's newest entries now: audit-checkpoint [chain ...]",
+                run: audit::commands::checkpoint,
+            },
+            modules::Command {
+                name: "audit-keygen",
+                about: "Print a new AUDIT_SIGNING_KEY",
+                run: audit::commands::keygen,
+            },
+        ];
         let mut all: Vec<modules::Command> = Vec::new();
         for command in self
             .commands
@@ -1203,6 +1268,15 @@ impl FrameworkApp {
             _ => cfg,
         };
 
+        // The audit log's key, before any database is opened: an app that
+        // must log doesn't start without it.
+        let audit = self
+            .resolve_audit(cfg.env == Env::Dev)
+            .unwrap_or_else(|err| {
+                error!("{err}");
+                panic!("{err}");
+            });
+
         // With tenancy there is no one database: the platform's and the
         // tenants' are opened here, and `AppData::db` is the closed pool, so
         // code that still reaches for it fails instead of touching the wrong
@@ -1212,19 +1286,35 @@ impl FrameworkApp {
             (closed_pool(), Some(runtime))
         } else {
             let db_pool = init_db(&cfg, self.migrator.take()).await?;
+            if audit.is_some() {
+                audit::ensure_schema(&db_pool)
+                    .await
+                    .map_err(|e| std::io::Error::other(format!("creating the audit log: {e}")))?;
+            }
             self.run_startup_hooks(&db_pool).await;
             (db_pool, None)
         };
         let cron_pool = tenancy.as_ref().map(|_| db_pool.clone());
+        let audit_jobs = audit.clone().map(|audit| {
+            let chains = match &tenancy {
+                Some(runtime) => audit::jobs::Chains::Tenancy(runtime.registry.platform.clone()),
+                None => audit::jobs::Chains::App(db_pool.clone()),
+            };
+            (audit, chains, cfg.clone(), self.admin_roles)
+        });
 
         if let Some(command) = command {
             let stack = self
                 .into_stack(cfg, db_pool, TemplateMode::Lenient, tenancy)
                 .unwrap_or_else(|err| panic!("{err}"));
             let ctx = stack.command_ctx(args[1..].to_vec());
-            return (command.run)(ctx)
-                .await
-                .map_err(|e| std::io::Error::other(format!("{}: {e}", command.name)));
+            let run = (command.run)(ctx);
+            let result = if audit.is_some() {
+                audit::scope(audit::system(format!("command:{}", command.name)), run).await
+            } else {
+                run.await
+            };
+            return result.map_err(|e| std::io::Error::other(format!("{}: {e}", command.name)));
         }
 
         let module_crons: Vec<modules::ModuleCronFn> =
@@ -1239,7 +1329,14 @@ impl FrameworkApp {
         // Jobs skip their runs while maintenance mode is on (see
         // `maintenance`), reading the same switch the requests do.
         maintenance::gate_cron_jobs(stack.maintenance.clone());
-        start_cron_scheduler(cronjobs_fn, module_crons, &database_url, cron_pool).await;
+        start_cron_scheduler(
+            cronjobs_fn,
+            module_crons,
+            &database_url,
+            cron_pool,
+            audit_jobs,
+        )
+        .await;
         info!(
             "Theme: {}",
             stack
@@ -1503,10 +1600,17 @@ impl FrameworkApp {
             page_contexts: web::Data::new(page_contexts),
             user_reader: auth::UserReader(self.user_reader),
             grants_loader: self.grants_loader.clone(),
-            catalog: web::Data::new(grants::Catalog::build(&self.modules, &self.permissions)),
+            catalog: web::Data::new(grants::Catalog::build(&self.modules, &{
+                let mut permissions = self.permissions.clone();
+                if self.audit_runtime.is_some() {
+                    permissions.push(audit::READ_PERMISSION);
+                }
+                permissions
+            })),
             enabled_modules,
             config_installs,
             cfg,
+            audit: self.audit_runtime.clone(),
         })
     }
 }
@@ -1517,6 +1621,15 @@ pub(crate) enum TemplateMode {
     Lenient,
     Strict,
 }
+
+/// What the audit log's jobs need: the log, where its chains are, the
+/// config (for mail) and the admin roles (the digest's recipients).
+type AuditJobs = (
+    std::sync::Arc<audit::Audit>,
+    audit::jobs::Chains,
+    std::sync::Arc<config::Config>,
+    Option<fn() -> Vec<&'static str>>,
+);
 
 /// The shared, cloneable state every worker's [`App`] is built from.
 #[derive(Clone)]
@@ -1544,9 +1657,16 @@ pub(crate) struct AppStack {
     enabled_modules: modules::EnabledModules,
     config_installs: Vec<modules::ParsedConfig>,
     tenancy: Option<web::Data<tenancy::TenancyState>>,
+    /// The audit log, when the app has one.
+    audit: Option<std::sync::Arc<audit::Audit>>,
 }
 
 impl AppStack {
+    /// Whether the app has the audit log.
+    pub(crate) fn has_audit(&self) -> bool {
+        self.audit.is_some()
+    }
+
     /// What a command gets.
     pub(crate) fn command_ctx(&self, args: Vec<String>) -> modules::CommandCtx {
         modules::CommandCtx {
@@ -1554,6 +1674,7 @@ impl AppStack {
             args,
             configs: self.config_installs.clone(),
             tenancy: self.tenancy.as_ref().map(|state| state.registry.clone()),
+            audit: self.audit.clone(),
         }
     }
 
@@ -1603,6 +1724,7 @@ impl AppStack {
         let config_installs = self.config_installs.clone();
         let has_users = self.user_reader.0.is_some();
         let tenancy = self.tenancy.clone();
+        let audit = self.audit.clone();
         let mut app = App::new()
             .app_data(self.page_contexts.clone())
             .app_data(self.user_reader)
@@ -1616,6 +1738,13 @@ impl AppStack {
             // headers to believe. App-level data, so the outermost middleware
             // (the global rate limiter) sees it too.
             .app_data(self.cfg.trusted_proxies.clone())
+            // The audit log's who/how for everything the request records
+            // (see `audit::context`). Innermost, so the handler runs inside
+            // it; only in an app with the audit log.
+            .wrap(actix_web::middleware::Condition::new(
+                audit.is_some(),
+                actix_web::middleware::from_fn(audit::context::middleware),
+            ))
             // Maintenance mode (see `maintenance`). Innermost, so it sees the
             // path normalized and without a language prefix, and its page
             // still gets the CSP nonce, compression and the request span.
@@ -1717,6 +1846,10 @@ impl AppStack {
             app = app.configure(move |cfg| (config.install)(cfg));
         }
 
+        if let Some(audit) = &audit {
+            app = app.app_data(web::Data::from(audit.clone()));
+        }
+
         if let Some(tenancy) = tenancy {
             app = app.app_data(tenancy.clone());
             return app
@@ -1729,6 +1862,7 @@ impl AppStack {
                     api_docs,
                     module_routes,
                     model_routes,
+                    audit.is_some(),
                 ));
         }
 
@@ -1742,6 +1876,10 @@ impl AppStack {
         // the app's role type (`FrameworkApp::models`).
         if has_users {
             app = app.configure(settings::routes);
+            // The Protokoll (see `audit`), likewise.
+            if audit.is_some() {
+                app = app.configure(audit::routes::routes);
+            }
         }
 
         // API documentation, after the app's routes so an app can supply
@@ -1852,6 +1990,7 @@ fn tenant_scope(
     api_docs: Option<std::sync::Arc<models::openapi::ApiDocs>>,
     module_routes: Vec<fn(&mut web::ServiceConfig)>,
     model_routes: Option<ModelRoutesFn>,
+    audit: bool,
 ) -> actix_web::Scope<
     impl actix_web::dev::ServiceFactory<
         actix_web::dev::ServiceRequest,
@@ -1866,6 +2005,10 @@ fn tenant_scope(
         scope = scope.configure(move |cfg| (configure_fn)(cfg));
     }
     scope = scope.configure(tenant_routes);
+    // The tenant's Protokoll (see `audit`), after the app's routes.
+    if audit {
+        scope = scope.configure(audit::routes::routes);
+    }
     if let Some(docs) = api_docs {
         scope = scope.configure(models::openapi::routes(docs));
     }
@@ -2049,10 +2192,18 @@ async fn start_cron_scheduler(
     module_crons: Vec<modules::ModuleCronFn>,
     database_url: &str,
     given: Option<SqlitePool>,
+    audit_jobs: Option<AuditJobs>,
 ) {
     let mut sched = JobScheduler::new()
         .await
         .expect("Failed to create job scheduler");
+
+    // The audit log's own: checkpoints, retention, the digest.
+    if let Some((audit, chains, cfg, admin_roles)) = audit_jobs {
+        audit::jobs::install(&sched, audit, chains, cfg, admin_roles)
+            .await
+            .expect("Failed to add the audit log's jobs");
+    }
 
     if cronjobs_fn.is_some() || !module_crons.is_empty() {
         let cron_db_pool = match given {

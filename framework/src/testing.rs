@@ -337,6 +337,11 @@ impl TestApp {
         crate::settings::ensure_table(&db)
             .await
             .map_err(|e| format!("fse_settings: {e}"))?;
+        if app.resolve_audit(true)?.is_some() {
+            crate::audit::ensure_schema(&db)
+                .await
+                .map_err(|e| format!("audit log: {e}"))?;
+        }
         app.run_startup_hooks(&db).await;
         let commands = app.all_commands();
         let cfg = std::sync::Arc::new(config(TEST_SECRET));
@@ -376,6 +381,12 @@ impl TestApp {
             .await
             .map_err(|e| e.to_string())?;
         crate::tenancy::platform::prepare(&platform).await?;
+        let audit = app.resolve_audit(true)?.is_some();
+        if audit {
+            crate::audit::ensure_schema(&platform)
+                .await
+                .map_err(|e| format!("audit log: {e}"))?;
+        }
         let base = 1_000_000_000
             + NEXT_BASE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) * 1_000_000;
         for table in ["users", "tenants"] {
@@ -417,7 +428,8 @@ impl TestApp {
                 &cfg.protocol,
                 &cfg.domain,
             )
-            .with_on_provision(on_provision),
+            .with_on_provision(on_provision)
+            .with_audit(audit),
         );
         let commands = app.all_commands();
         let runtime = crate::tenancy::TenancyRuntime {
@@ -586,7 +598,13 @@ impl TestApp {
         let ctx = self
             .stack
             .command_ctx(args.iter().map(ToString::to_string).collect());
-        (command.run)(ctx).await.map_err(|e| e.to_string())
+        let run = (command.run)(ctx);
+        let result = if self.stack.has_audit() {
+            crate::audit::scope(crate::audit::system(format!("command:{name}")), run).await
+        } else {
+            run.await
+        };
+        result.map_err(|e| e.to_string())
     }
 
     /// A user with `role`, created (or updated) in the `users` table, with
