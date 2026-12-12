@@ -304,6 +304,9 @@ pub struct UiModel {
     /// `scoped_through = ItemCompany` — the table of the nested model whose
     /// rows file this one under one or more scopes (see [`crate::grants`]).
     pub scoped_through: Option<&'static str>,
+    /// Changes are recorded in the audit log (unless `no_audit`), when the
+    /// app has one (see [`crate::audit`]).
+    pub audit: bool,
     /// `order_by = "-date"` — the list's default order: column, descending.
     pub order_by: Option<(&'static str, bool)>,
     /// `per_page = 25` — the list's default page size.
@@ -989,6 +992,217 @@ pub fn delete_error(err: sqlx::Error) -> AppError {
 /// refused because other rows still point at the row.
 pub const STILL_REFERENCED: &str = "still_referenced";
 
+/// For the code `#[model]` emits: every column of a row but the key, as
+/// (name, value, redacted). Redacted columns (secret-looking, hidden,
+/// json/blob) are compared, never recorded. Not part of the public API.
+#[doc(hidden)]
+pub type AuditValues = Vec<(&'static str, serde_json::Value, bool)>;
+
+/// For the code `#[model]` emits: whether this change goes into the audit
+/// log — the app has one and the model isn't `no_audit`. Not part of the
+/// public API.
+#[doc(hidden)]
+#[must_use]
+pub fn audit_on(table: &str) -> bool {
+    crate::audit::active() && model(table).is_some_and(|m| m.ui.audit)
+}
+
+/// For the code `#[model]` emits: a row's title as text. Not part of the
+/// public API.
+#[doc(hidden)]
+#[must_use]
+pub fn audit_title(value: serde_json::Value) -> String {
+    match value {
+        serde_json::Value::String(s) => s,
+        serde_json::Value::Null => String::new(),
+        other => other.to_string(),
+    }
+}
+
+/// The scope rows a row of `table` belongs to: its `scoped_by` target, or
+/// itself (and what it lies `within`) for an access scope.
+fn audit_scopes(table: &str, id: i64, values: &AuditValues) -> serde_json::Value {
+    let Some(meta) = model(table) else {
+        return serde_json::json!([]);
+    };
+    let value_of = |column: &str| {
+        values
+            .iter()
+            .find(|(name, _, _)| *name == column)
+            .and_then(|(_, v, _)| v.as_i64())
+    };
+    let mut scopes = Vec::new();
+    if meta.ui.access_scope.is_some() {
+        scopes.push(serde_json::json!([meta.table.name, id]));
+    }
+    if let (Some(column), Some(target)) = (meta.scope_column(), meta.scope_column_target())
+        && let Some(value) = value_of(column)
+    {
+        scopes.push(serde_json::json!([target.table.name, value]));
+    }
+    serde_json::Value::Array(scopes)
+}
+
+fn audit_entry(
+    action: &str,
+    table: &str,
+    user: &CurrentUser,
+    id: i64,
+    title: String,
+    values: &AuditValues,
+) -> crate::audit::Entry {
+    let entry = crate::audit::Entry::change(action)
+        .on(table, id)
+        .by(user.id())
+        .scopes(audit_scopes(table, id, values));
+    if title.is_empty() {
+        entry
+    } else {
+        entry.titled(title)
+    }
+}
+
+/// `{name: value}` of the recorded columns, and the names of the redacted
+/// ones that hold something.
+fn audit_snapshot(values: &AuditValues) -> serde_json::Value {
+    let mut shown = serde_json::Map::new();
+    let mut set = Vec::new();
+    for (name, value, redacted) in values {
+        if *redacted {
+            if !value.is_null() {
+                set.push(*name);
+            }
+        } else {
+            shown.insert((*name).to_string(), value.clone());
+        }
+    }
+    serde_json::json!({ "values": shown, "redacted": set })
+}
+
+/// The changed columns, old → new (redacted ones only as changed).
+fn audit_diff(before: &AuditValues, after: &AuditValues) -> Vec<serde_json::Value> {
+    after
+        .iter()
+        .filter_map(|(name, new, redacted)| {
+            let old = before
+                .iter()
+                .find(|(n, _, _)| n == name)
+                .map_or(&serde_json::Value::Null, |(_, v, _)| v);
+            if old == new {
+                return None;
+            }
+            Some(if *redacted {
+                serde_json::json!({ "field": name, "changed": true })
+            } else {
+                serde_json::json!({ "field": name, "old": old, "new": new })
+            })
+        })
+        .collect()
+}
+
+/// For the code `#[model]` emits: a created row, inside its transaction.
+/// Not part of the public API.
+///
+/// # Errors
+///
+/// The database error.
+#[doc(hidden)]
+pub async fn audit_created(
+    conn: &mut DbConn,
+    table: &str,
+    user: &CurrentUser,
+    id: i64,
+    title: String,
+    values: AuditValues,
+) -> AppResult<()> {
+    let entry =
+        audit_entry("create", table, user, id, title, &values).data(audit_snapshot(&values));
+    crate::audit::record_in(conn, entry).await
+}
+
+/// For the code `#[model]` emits: an updated row, inside its transaction —
+/// nothing when no column changed. Not part of the public API.
+///
+/// # Errors
+///
+/// The database error.
+#[doc(hidden)]
+pub async fn audit_updated(
+    conn: &mut DbConn,
+    table: &str,
+    user: &CurrentUser,
+    id: i64,
+    title: String,
+    before: AuditValues,
+    after: AuditValues,
+) -> AppResult<()> {
+    let changes = audit_diff(&before, &after);
+    if changes.is_empty() {
+        return Ok(());
+    }
+    let entry = audit_entry("update", table, user, id, title, &after)
+        .data(serde_json::json!({ "changes": changes }));
+    crate::audit::record_in(conn, entry).await
+}
+
+/// For the code `#[model]` emits: a deleted row with all it held, inside
+/// its transaction. Not part of the public API.
+///
+/// # Errors
+///
+/// The database error.
+#[doc(hidden)]
+pub async fn audit_deleted(
+    conn: &mut DbConn,
+    table: &str,
+    user: &CurrentUser,
+    id: i64,
+    title: String,
+    values: AuditValues,
+) -> AppResult<()> {
+    let entry =
+        audit_entry("delete", table, user, id, title, &values).data(audit_snapshot(&values));
+    crate::audit::record_in(conn, entry).await
+}
+
+/// For the code `#[model]` emits: a row action and what it changed (`after`
+/// `None`: the action removed the row). Recorded right after the action,
+/// which runs on its own. Not part of the public API.
+///
+/// # Errors
+///
+/// The database error.
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub async fn audit_acted(
+    db: &Db,
+    table: &str,
+    user: &CurrentUser,
+    id: i64,
+    title: String,
+    action: &str,
+    before: AuditValues,
+    after: Option<AuditValues>,
+) -> AppResult<()> {
+    let changes = after
+        .as_ref()
+        .map_or_else(Vec::new, |after| audit_diff(&before, after));
+    let entry = audit_entry(
+        "action",
+        table,
+        user,
+        id,
+        title,
+        after.as_ref().unwrap_or(&before),
+    )
+    .data(serde_json::json!({
+        "action": action,
+        "changes": changes,
+        "removed": after.is_none(),
+    }));
+    crate::audit::record(db, entry).await
+}
+
 /// The [`AppError::Conflict`] message (and form error code) of a delete
 /// refused because the row is the last one filing its parent under a scope
 /// (`scoped_through`): a parent always keeps at least one.
@@ -1557,6 +1771,7 @@ mod tests {
         access_scope: None,
         no_grants: false,
         scoped_through: None,
+        audit: true,
         order_by: None,
         per_page: None,
         public_order_by: None,

@@ -68,6 +68,7 @@ pub fn expand(args: TokenStream, item: &syn::ItemStruct) -> syn::Result<TokenStr
         quote!()
     };
     let no_grants = opts.no_grants;
+    let audit = !opts.no_audit;
     let scoped_through = match &opts.scoped_through {
         Some(child) => quote!(::core::option::Option::Some(
             <#child as ::full_stack_engine::models::Model>::TABLE
@@ -167,6 +168,7 @@ pub fn expand(args: TokenStream, item: &syn::ItemStruct) -> syn::Result<TokenStr
                     access_scope: #access_scope,
                     no_grants: #no_grants,
                     scoped_through: #scoped_through,
+                    audit: #audit,
                     order_by: #order_by,
                     per_page: #per_page,
                     public_order_by: #public_order_by,
@@ -269,6 +271,14 @@ fn scoped_child_impl(ident: &syn::Ident, table: &TableDef, opts: &ModelOpts) -> 
                 self.#scope_field
             }
 
+            fn audit_values(&self) -> #models::AuditValues {
+                __fse_audit_values(self)
+            }
+
+            fn audit_title(&self) -> ::std::string::String {
+                __fse_audit_title(self)
+            }
+
             fn insert_first(
                 __conn: &mut #models::DbConn,
                 __parent_id: i64,
@@ -363,6 +373,8 @@ pub(crate) struct ModelOpts {
     pub(crate) no_grants: bool,
     /// `scoped_through = Child` — rows filed under scopes by a nested model.
     pub(crate) scoped_through: Option<syn::Path>,
+    /// `no_audit` — changes stay out of the audit log.
+    pub(crate) no_audit: bool,
 }
 
 impl ModelOpts {
@@ -628,6 +640,8 @@ fn model_opts(args: TokenStream, table: &TableDef) -> syn::Result<ModelOpts> {
                 opts.scoped_through = Some(meta.value()?.parse()?);
             } else if meta.path.is_ident("no_grants") {
                 opts.no_grants = true;
+            } else if meta.path.is_ident("no_audit") {
+                opts.no_audit = true;
             } else if meta.path.is_ident("hooks") {
                 opts.hooks = true;
             } else if meta.path.is_ident("api") {
@@ -646,7 +660,7 @@ fn model_opts(args: TokenStream, table: &TableDef) -> syn::Result<ModelOpts> {
                      disabled, no_create, no_edit, no_delete, title_field, owner, parent, \
                      order_by, public_order_by, per_page, nav, public_nav, actions(...), link, \
                      scoped_by, scoped_through, access_scope, access_scope(within = ...), \
-                     no_grants or hooks",
+                     no_grants, no_audit or hooks",
                 ));
             }
             Ok(())

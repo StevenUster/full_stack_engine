@@ -92,6 +92,14 @@ pub trait ScopedChild: models::Model + Sized {
     /// The scope this row files its parent under.
     fn scope_id(&self) -> i64;
 
+    /// The row's columns, for the audit log. Not part of the public API.
+    #[doc(hidden)]
+    fn audit_values(&self) -> models::AuditValues;
+
+    /// The row's title, for the audit log. Not part of the public API.
+    #[doc(hidden)]
+    fn audit_title(&self) -> String;
+
     /// Inserts the first scope row of a new parent row, inside the parent's
     /// create transaction. Not part of the public API.
     #[doc(hidden)]

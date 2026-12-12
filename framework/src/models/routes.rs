@@ -952,9 +952,13 @@ async fn link_add<R: Role>(
     if !super::ref_visible(&req.db(), &cx.user, link.ui.other, other_id).await? {
         return Err(not_found(link.other()));
     }
-    link.resource
+    if link
+        .resource
         .add(&req.db(), &cx.user, owner_id, other_id)
-        .await?;
+        .await?
+    {
+        audit_link(link, &req.db(), &cx.user, owner_id, other_id, "link_added").await?;
+    }
     Ok(see_other(&format!(
         "{}{}/{owner_id}/{}",
         data.lang_prefix(&req),
@@ -976,10 +980,55 @@ async fn link_remove<R: Role>(
         .remove(&req.db(), &cx.user, owner_id, other_id)
         .await?
     {
+        audit_link(
+            link,
+            &req.db(),
+            &cx.user,
+            owner_id,
+            other_id,
+            "link_removed",
+        )
+        .await?;
         Ok(HttpResponse::Ok().json(json!({ "ok": true })))
     } else {
         Err(AppError::NotFound("not linked".into()))
     }
+}
+
+/// A link added or removed, in the audit log of the owner row (recorded
+/// right after the link changed).
+async fn audit_link(
+    link: &'static LinkMeta,
+    db: &super::Db,
+    user: &CurrentUser,
+    owner_id: i64,
+    other_id: i64,
+    action: &str,
+) -> AppResult<()> {
+    let (owner, other) = (link.owner(), link.other());
+    if !crate::audit::active() || !owner.ui.audit {
+        return Ok(());
+    }
+    let title = |refs: std::collections::HashMap<i64, super::Ref>, id: i64| {
+        refs.get(&id)
+            .map(|r| super::audit_title(r.title.clone()))
+            .unwrap_or_default()
+    };
+    let owner_title = title(owner.resource.refs(db, &[owner_id]).await?, owner_id);
+    let other_title = title(other.resource.refs(db, &[other_id]).await?, other_id);
+    let mut entry = crate::audit::Entry::change(action)
+        .on(owner.table.name.as_str(), owner_id)
+        .by(user.id())
+        .data(json!({
+            "link": link.table.name,
+            "other_table": other.table.name,
+            "other_id": other_id,
+            "other_title": other_title,
+        }));
+    if !owner_title.is_empty() {
+        entry = entry.titled(owner_title);
+    }
+    crate::audit::record(db, entry).await
 }
 
 // ------------------------------------------------------------------ shared

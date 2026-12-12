@@ -26,6 +26,7 @@ pub fn emit(
     title_field: &str,
 ) -> TokenStream {
     let row_json = emit_row_json(ident, cols);
+    let audit_fns = emit_audit_fns(ident, cols, title_field);
     let scope = emit_scope(ident, opts, cols);
     let allowed = emit_allowed_actions(ident, opts);
     let list = emit_list(ident, table, opts, cols);
@@ -42,6 +43,7 @@ pub fn emit(
 
     quote! {
         #row_json
+        #audit_fns
         #scope
         #allowed
 
@@ -229,6 +231,39 @@ fn emit_row_json(ident: &syn::Ident, cols: &[ColInfo]) -> TokenStream {
                 <#ident as ::full_stack_engine::models::ModelHooks>::decorate(__row, __m);
             }
             __v
+        }
+    }
+}
+
+/// `__fse_audit_values(row)` — every column but the key as (name, value,
+/// redacted) for the audit log; hidden, secret-looking and json/blob
+/// columns are redacted (compared, never recorded) — and
+/// `__fse_audit_title(row)`.
+fn emit_audit_fns(ident: &syn::Ident, cols: &[ColInfo], title_field: &str) -> TokenStream {
+    let models = quote!(::full_stack_engine::models);
+    let row = quote!(__row);
+    let values = cols.iter().filter(|c| !c.def.primary_key).map(|c| {
+        let name = &c.def.name;
+        let value = json_value(c, &row);
+        let redacted = c.hidden;
+        quote!((#name, #models::serde_json::json!(#value), #redacted))
+    });
+    let title = cols.iter().find(|c| c.def.name == title_field).map_or_else(
+        || quote!(#models::serde_json::Value::Null),
+        |c| {
+            let value = json_value(c, &row);
+            quote!(#models::serde_json::json!(#value))
+        },
+    );
+    quote! {
+        #[allow(dead_code)]
+        fn __fse_audit_values(__row: &#ident) -> #models::AuditValues {
+            ::std::vec![#(#values),*]
+        }
+
+        #[allow(dead_code)]
+        fn __fse_audit_title(__row: &#ident) -> ::std::string::String {
+            #models::audit_title(#title)
         }
     }
 }
@@ -1123,6 +1158,28 @@ fn emit_write(
             let mut __tx = ::fse_orm::begin_immediate(db).await?;
             let __row = ::fse_orm::insert!(#ident, &mut *__tx, #(#assigns),*).await?;
             let __first = #sc::insert_first(&mut *__tx, __row.id, __scope_id, __user.id()).await?;
+            if #models::audit_on(<#ident>::TABLE) {
+                #models::audit_created(
+                    &mut *__tx,
+                    <#ident>::TABLE,
+                    __user,
+                    __row.id,
+                    __fse_audit_title(&__row),
+                    __fse_audit_values(&__row),
+                )
+                .await?;
+            }
+            if #models::audit_on(<#child as #models::Model>::TABLE) {
+                #models::audit_created(
+                    &mut *__tx,
+                    <#child as #models::Model>::TABLE,
+                    __user,
+                    __first.id,
+                    #sc::audit_title(&__first),
+                    #sc::audit_values(&__first),
+                )
+                .await?;
+            }
             __tx.commit().await?;
             #hooks::after_save(&__row, db, __user, true).await?;
             ::full_stack_engine::events::emit(db, &::full_stack_engine::events::RowSaved {
@@ -1143,7 +1200,24 @@ fn emit_write(
             ::core::result::Result::Ok(::core::result::Result::Ok(__row.id))
         },
         (Write::Create, None) => quote! {
-            let __row = ::fse_orm::insert!(#ident, db, #(#assigns),*).await?;
+            // With the audit log: the row and its entry, one write.
+            let __row = if #models::audit_on(<#ident>::TABLE) {
+                let mut __tx = ::fse_orm::begin_immediate(db).await?;
+                let __row = ::fse_orm::insert!(#ident, &mut *__tx, #(#assigns),*).await?;
+                #models::audit_created(
+                    &mut *__tx,
+                    <#ident>::TABLE,
+                    __user,
+                    __row.id,
+                    __fse_audit_title(&__row),
+                    __fse_audit_values(&__row),
+                )
+                .await?;
+                __tx.commit().await?;
+                __row
+            } else {
+                ::fse_orm::insert!(#ident, db, #(#assigns),*).await?
+            };
             #hooks::after_save(&__row, db, __user, true).await?;
             ::full_stack_engine::events::emit(db, &::full_stack_engine::events::RowSaved {
                 table: <#ident>::TABLE,
@@ -1155,8 +1229,33 @@ fn emit_write(
             ::core::result::Result::Ok(::core::result::Result::Ok(__row.id))
         },
         (Write::Update, _) => quote! {
-            ::fse_orm::update!(#ident, db, id == __id; #(#assigns),*).await?;
-            let __row = #ident::fetch(db, __id).await?.ok_or_else(__fse_not_found)?;
+            // With the audit log: the change and its entry, one write, the
+            // old values read under the same lock.
+            let __row = if #models::audit_on(<#ident>::TABLE) {
+                let mut __tx = ::fse_orm::begin_immediate(db).await?;
+                let __before = #ident::fetch(&mut *__tx, __id)
+                    .await?
+                    .ok_or_else(__fse_not_found)?;
+                ::fse_orm::update!(#ident, &mut *__tx, id == __id; #(#assigns),*).await?;
+                let __row = #ident::fetch(&mut *__tx, __id)
+                    .await?
+                    .ok_or_else(__fse_not_found)?;
+                #models::audit_updated(
+                    &mut *__tx,
+                    <#ident>::TABLE,
+                    __user,
+                    __id,
+                    __fse_audit_title(&__row),
+                    __fse_audit_values(&__before),
+                    __fse_audit_values(&__row),
+                )
+                .await?;
+                __tx.commit().await?;
+                __row
+            } else {
+                ::fse_orm::update!(#ident, db, id == __id; #(#assigns),*).await?;
+                #ident::fetch(db, __id).await?.ok_or_else(__fse_not_found)?
+            };
             #hooks::after_save(&__row, db, __user, false).await?;
             ::full_stack_engine::events::emit(db, &::full_stack_engine::events::RowSaved {
                 table: <#ident>::TABLE,
@@ -1458,15 +1557,15 @@ fn emit_delete(ident: &syn::Ident, opts: &ModelOpts) -> TokenStream {
     // A scope row whose parent is `scoped_through`: its parent keeps at
     // least one — checked up front, and again inside the deleting
     // transaction so two concurrent deletes can't both pass.
-    let (guard, remove) = match (&opts.parent, &opts.scoped_by) {
+    let last = quote! {
+        return ::core::result::Result::Err(#models::AppError::Conflict(
+            #models::LAST_SCOPE_ROW.to_string(),
+        ));
+    };
+    let (guard, recheck) = match (&opts.parent, &opts.scoped_by) {
         (Some(parent), Some(_)) => {
             let pc = col_const(parent);
             let pf = field_ident(parent);
-            let last = quote! {
-                return ::core::result::Result::Err(#models::AppError::Conflict(
-                    #models::LAST_SCOPE_ROW.to_string(),
-                ));
-            };
             (
                 quote! {
                     let __guarded = #models::guards_last_scope_row(<#ident>::TABLE)?;
@@ -1481,28 +1580,48 @@ fn emit_delete(ident: &syn::Ident, opts: &ModelOpts) -> TokenStream {
                     }
                 },
                 quote! {
-                    if __guarded {
-                        let mut __tx = ::fse_orm::begin_immediate(db).await?;
-                        if #ident::find()
+                    if __guarded
+                        && #ident::find()
                             .filter(#ident::#pc.eq(__stored.#pf))
                             .count(&mut *__tx)
                             .await?
                             <= 1
-                        {
-                            #last
-                        }
-                        #ident::delete(&mut *__tx, id).await.map_err(#models::delete_error)?;
-                        __tx.commit().await?;
-                    } else {
-                        #ident::delete(db, id).await.map_err(#models::delete_error)?;
+                    {
+                        #last
                     }
                 },
             )
         }
-        _ => (
-            quote!(),
-            quote!(#ident::delete(db, id).await.map_err(#models::delete_error)?;),
-        ),
+        _ => (quote!(let __guarded = false;), quote!()),
+    };
+    // With the audit log (or the guard): the delete and its entry, one
+    // write, with the row as it was under the same lock.
+    let remove = quote! {
+        let __audit = #models::audit_on(<#ident>::TABLE);
+        if __audit || __guarded {
+            let mut __tx = ::fse_orm::begin_immediate(db).await?;
+            #recheck
+            let __before = if __audit {
+                #ident::fetch(&mut *__tx, id).await?
+            } else {
+                ::core::option::Option::None
+            };
+            #ident::delete(&mut *__tx, id).await.map_err(#models::delete_error)?;
+            if let ::core::option::Option::Some(__before) = &__before {
+                #models::audit_deleted(
+                    &mut *__tx,
+                    <#ident>::TABLE,
+                    __user,
+                    id,
+                    __fse_audit_title(__before),
+                    __fse_audit_values(__before),
+                )
+                .await?;
+            }
+            __tx.commit().await?;
+        } else {
+            #ident::delete(db, id).await.map_err(#models::delete_error)?;
+        }
     };
     quote! {
         fn delete<'a>(
@@ -1560,7 +1679,23 @@ fn emit_act(ident: &syn::Ident, opts: &ModelOpts) -> TokenStream {
                 if !#hooks::can_act(&__row, #name, db, __user).await? {
                     return ::core::result::Result::Err(#models::AppError::NoAuth);
                 }
-                #ident::#a(&__row, #models::ActionCx { db, user: __user, form: __form }).await
+                let __result =
+                    #ident::#a(&__row, #models::ActionCx { db, user: __user, form: __form }).await;
+                if __result.is_ok() && #models::audit_on(<#ident>::TABLE) {
+                    let __after = #ident::fetch(db, __id).await?;
+                    #models::audit_acted(
+                        db,
+                        <#ident>::TABLE,
+                        __user,
+                        __id,
+                        __fse_audit_title(__after.as_ref().unwrap_or(&__row)),
+                        #name,
+                        __fse_audit_values(&__row),
+                        __after.as_ref().map(__fse_audit_values),
+                    )
+                    .await?;
+                }
+                __result
             }
         }
     });
